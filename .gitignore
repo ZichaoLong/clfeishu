@@ -1,0 +1,19 @@
+# 运行时数据
+data/
+
+# Python 虚拟环境（安装到 ~/.local/share/feishu-cc/.venv/）
+.venv/
+
+# Python 缓存
+__pycache__/
+*.egg-info/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# 编辑器
+.idea/
+.vscode/
+*.swp
+*.swo
