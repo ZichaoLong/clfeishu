@@ -34,7 +34,6 @@ from bot.constants import (
     resolve_working_dir,
 )
 from bot.stream_parser import (
-    DEFAULT_MAX_OUTPUT,
     format_tool_call,
     parse_stream_line,
     render_log_parts,
@@ -62,7 +61,6 @@ _IDLE_PATCH_INTERVAL = 2.0  # 无新数据时进度提示刷新间隔（秒）
 
 # 默认配置
 _DEFAULT_TIMEOUT = 600          # 默认超时 10 分钟
-_DEFAULT_MAX_OUTPUT = DEFAULT_MAX_OUTPUT
 _DEFAULT_MAX_TURNS = 50         # Claude Code 最大轮次
 _MAX_QUEUE_SIZE = 10            # 每会话最大排队指令数
 
@@ -180,7 +178,6 @@ class ClaudeCodeHandler(BotHandler):
                 "claude_path": cc.get("claude_path", "/usr/bin/claude"),
                 "default_working_dir": cc.get("default_working_dir", ""),
                 "timeout": cc.get("timeout", _DEFAULT_TIMEOUT),
-                "max_output_chars": cc.get("max_output_chars", _DEFAULT_MAX_OUTPUT),
                 "default_perm_mode": cc.get("default_perm_mode", "interactive"),
                 "max_turns": cc.get("max_turns", _DEFAULT_MAX_TURNS),
                 "run_as_user": cc.get("run_as_user", ""),
@@ -638,19 +635,6 @@ class ClaudeCodeHandler(BotHandler):
                     segments.append({"type": "text", "content": text_chunk})
                     full_text += text_chunk
                     log_dirty = True
-
-                    # 截断保护
-                    if len(full_text) > cfg["max_output_chars"]:
-                        full_text = full_text[:cfg["max_output_chars"]]
-                        trunc_msg = "\n\n**[输出已截断，超出飞书卡片字符限制]**"
-                        segments[-1]["content"] += trunc_msg
-                        full_text += trunc_msg
-                        logger.warning(
-                            "[CC] 输出截断: user=%s, 字符数已达 %d 上限",
-                            user_id, cfg["max_output_chars"],
-                        )
-                        self._kill_process(user_id, chat_id)
-                        break
 
                 if meta:
                     cost_info = meta
