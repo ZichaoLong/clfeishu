@@ -75,8 +75,21 @@ class _PermissionRequestHandler(BaseHTTPRequestHandler):
         # 通过 session_id 反查用户
         user_info = perm_server.get_session_user(session_id)
         if not user_info:
-            # 未注册的 session 说明是 CLI 直接调用（非飞书 Bot 发起），直接放行。
-            # 飞书 Bot 发起的子进程在启动前必定已调用 register_session()。
+            # 未注册的 session 直接放行——这是 hook 是否真正劫持的唯一判断标准。
+            #
+            # 设计说明：
+            # feishu-cc 在启动 claude 子进程前调用 register_session()，任务结束后
+            # 调用 unregister_session()。因此 session 仅在 feishu-cc 主动执行期间
+            # 处于注册状态。
+            #
+            # 对于本地交互式 CLI、脚本调用等非 feishu-cc 场景，服务器不认识其
+            # session_id，直接返回 allow，hook 对调用方完全透明。
+            #
+            # 注意：Claude Code CLI 本身没有 session 文件锁机制。若在 feishu-cc
+            # 执行某 session 期间，同时在终端 `claude --resume <同一 uuid>`，
+            # 两个进程会并发写入同一 JSONL 历史文件，导致对话记录错乱，且该
+            # 终端的工具调用也会被路由到飞书权限服务器。feishu-cc 的 session UUID
+            # 由系统随机生成，用户不会主动知晓，实践中此冲突窗口可忽略。
             logger.info(
                 "[权限服务器] 未知 session_id=%s, 非飞书会话自动放行 (已注册会话: %s)",
                 session_id[:8],

@@ -9,32 +9,26 @@
 #   0 = 允许工具调用继续
 #   2 = 拒绝工具调用（stderr 内容反馈给 Claude）
 #
-# 端口号从 ${FEISHU_CC_DATA_DIR}/.feishu_perm_port 文件读取（未设置则用脚本所在项目的默认路径）。
-# 超时值从 ${FEISHU_CC_DATA_DIR}/.feishu_perm_timeout 文件读取。
-# 如果端口文件不存在（飞书 Bot 未运行），直接允许（exit 0）。
-# 执行过程记录到 ${FEISHU_CC_DATA_DIR}/feishu_hook.log，方便调试。
+# 是否真正劫持由权限服务器的 session 注册状态决定，而非环境变量：
+# - feishu-cc 启动 claude 子进程前注册 session_id，任务结束后注销；
+# - 服务器对未注册的 session 直接返回 allow，hook 对本地交互式 CLI 完全透明；
+# - FEISHU_CC_DATA_DIR 由 cc_handler.py 注入，仅用于告知 hook 端口文件位置，
+#   未注入时使用默认路径，行为不变。
 
 set -euo pipefail
 
-# 从脚本自身位置推算项目根目录（bot/ 上一级即为项目根）
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PROJ_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# 读取 stdin（权限请求 JSON）必须最先完成，stdin 只能读取一次
+INPUT=$(cat)
 
-# 数据目录：由 cc_handler.py 通过 FEISHU_CC_DATA_DIR 注入，始终为实际数据目录。
-# 环境变量未设置时（直接手动执行脚本的调试场景）回落到脚本旁推算的路径，
-# 注意安装后脚本在 venv site-packages 内，此 fallback 路径通常无效，
-# 需手动设置 FEISHU_CC_DATA_DIR 进行调试。
-DATA_DIR="${FEISHU_CC_DATA_DIR:-${PROJ_ROOT}/data/claude_code}"
+# 端口文件位置：FEISHU_CC_DATA_DIR 可覆盖默认路径（用于自定义数据目录场景）
+DATA_DIR="${FEISHU_CC_DATA_DIR:-$HOME/.local/share/feishu-cc}"
 
-# 日志文件
+# 日志文件（数据目录不存在时写入失败会被静默忽略）
 LOG_FILE="${DATA_DIR}/feishu_hook.log"
 
 _log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE" 2>/dev/null || true
 }
-
-# 读取 stdin（权限请求 JSON）
-INPUT=$(cat)
 
 # 提取 tool_name 和 session_id 用于日志（python3 解析，失败则显示原始）
 TOOL_NAME=$(echo "$INPUT" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('tool_name','unknown'))" 2>/dev/null) || TOOL_NAME="unknown"
