@@ -30,6 +30,122 @@ _log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE" 2>/dev/null || true
 }
 
+_is_safe_auto_allow_bash() {
+    python3 - "$1" <<'PYEOF'
+import shlex
+import sys
+
+cmd = sys.argv[1]
+if not cmd.strip():
+    sys.exit(1)
+
+# 保守策略：带换行、命令替换、反引号的命令不走自动放行。
+if any(ch in cmd for ch in ("\n", "\r", "`")) or "$(" in cmd:
+    sys.exit(1)
+
+try:
+    lexer = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&")
+    lexer.whitespace_split = True
+    tokens = list(lexer)
+except ValueError:
+    sys.exit(1)
+
+if not tokens:
+    sys.exit(1)
+
+segment_separators = {"&&", "||", ";", "|"}
+blocked_tokens = {"&", "(", ")"}
+input_redirs = {"<", "<<", "<<<"}
+null_output_redirs = {">", ">>"}
+blocked_find_flags = {"-exec", "-execdir", "-delete", "-ok", "-okdir"}
+readonly_cmds = {"ls", "pwd", "cat", "echo", "grep", "which", "type", "command", "true", "false"}
+
+
+def is_write_redir(tok: str) -> bool:
+    return bool(tok) and ">" in tok and set(tok) <= set("><&|")
+
+
+def segment_is_safe(segment: list[str]) -> bool:
+    if not segment:
+        return False
+
+    argv: list[str] = []
+    i = 0
+    while i < len(segment):
+        tok = segment[i]
+        next_tok = segment[i + 1] if i + 1 < len(segment) else ""
+        next2_tok = segment[i + 2] if i + 2 < len(segment) else ""
+
+        if tok in blocked_tokens:
+            return False
+
+        # 输出重定向到 /dev/null 不产生持久写入，可视为安全的降噪写法。
+        if tok in null_output_redirs and next_tok == "/dev/null":
+            i += 2
+            continue
+        if tok.isdigit() and next_tok in null_output_redirs and next2_tok == "/dev/null":
+            i += 3
+            continue
+
+        # fd 复制重定向只在现有文件描述符之间转发输出，不产生持久写入。
+        if tok == ">&" and next_tok.isdigit():
+            i += 2
+            continue
+        if tok.isdigit() and next_tok == ">&" and next2_tok.isdigit():
+            i += 3
+            continue
+
+        if is_write_redir(tok):
+            return False
+
+        # 显式 fd 输入重定向，如 0< file
+        if tok.isdigit() and next_tok in input_redirs:
+            if i + 2 >= len(segment):
+                return False
+            i += 3
+            continue
+
+        if tok in input_redirs:
+            if i + 1 >= len(segment):
+                return False
+            i += 2
+            continue
+
+        argv.append(tok)
+        i += 1
+
+    if not argv:
+        return False
+
+    name = argv[0]
+    if name in readonly_cmds:
+        return True
+
+    if name == "find":
+        return not any(tok in blocked_find_flags for tok in argv[1:])
+
+    return False
+
+
+segments: list[list[str]] = [[]]
+for tok in tokens:
+    if tok in segment_separators:
+        if not segments[-1]:
+            sys.exit(1)
+        segments.append([])
+    else:
+        segments[-1].append(tok)
+
+if not segments[-1]:
+    sys.exit(1)
+
+if all(segment_is_safe(segment) for segment in segments):
+    sys.exit(0)
+
+sys.exit(1)
+PYEOF
+}
+
 # 提取 tool_name 和 session_id 用于日志（python3 解析，失败则显示原始）
 TOOL_NAME=$(echo "$INPUT" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('tool_name','unknown'))" 2>/dev/null) || TOOL_NAME="unknown"
 SESSION_ID=$(echo "$INPUT" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('session_id','')[:8])" 2>/dev/null) || SESSION_ID="unknown"
@@ -45,22 +161,18 @@ case "$TOOL_NAME" in
         ;;
 esac
 
-# Bash 工具：ls 类命令（纯列目录，只读）自动放行
-# 匹配第一个 token 恰好为 ls（不匹配 lsblk/lsof 等其他命令）
+# Bash 工具：仅对“由只读白名单命令组成”的简单命令链自动放行。
+# 允许 && / || / ; / | 连接多个只读段，但输出重定向、后台执行、
+# 命令替换、分组等高风险 shell 语法仍会转人工确认。
 if [ "$TOOL_NAME" = "Bash" ]; then
     BASH_CMD=$(echo "$INPUT" | python3 -c \
         "import sys,json; d=json.load(sys.stdin); print(d.get('tool_input',{}).get('command',''))" \
         2>/dev/null) || BASH_CMD=""
-    if echo "$BASH_CMD" | grep -qE '^\s*(ls|pwd|cat|echo|grep|which|type)(\s|$)'; then
-        _log "只读/输出类命令，自动放行: ${BASH_CMD}"
+    if _is_safe_auto_allow_bash "$BASH_CMD"; then
+        _log "只读 Bash 命令链，自动放行: ${BASH_CMD}"
         exit 0
-    fi
-    # find：无 -exec/-execdir/-delete/-ok/-okdir 时视为只读搜索，自动放行
-    if echo "$BASH_CMD" | grep -qE '^\s*find(\s|$)'; then
-        if ! echo "$BASH_CMD" | grep -qE '\-(exec|execdir|delete|ok|okdir)\b'; then
-            _log "find 只读搜索命令，自动放行: ${BASH_CMD}"
-            exit 0
-        fi
+    else
+        _log "Bash 命令未命中自动放行白名单，转人工确认: ${BASH_CMD}"
     fi
 fi
 
