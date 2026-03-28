@@ -65,6 +65,13 @@ class SessionStore:
 
             sessions: list[dict] = data.get(user_id, [])
             existing = next((s for s in sessions if s["session_id"] == session_id), None)
+            explicit_name = _normalize_session_name(
+                session.get("session_name", "")
+            ) or (
+                session.get("title", "")
+                if session.get("title_customized")
+                else ""
+            )
             if existing:
                 existing["working_dir"] = session.get("working_dir") or existing.get("working_dir", "")
                 existing["created_at"] = _earlier_time(
@@ -83,7 +90,10 @@ class SessionStore:
                     )
                 if session.get("starred"):
                     existing["starred"] = True
-                if not existing.get("title_customized") and session.get("title"):
+                if explicit_name and not existing.get("title_customized"):
+                    existing["title"] = explicit_name
+                    existing["title_customized"] = True
+                elif not existing.get("title_customized") and session.get("title"):
                     existing["title"] = session["title"]
             else:
                 if touch:
@@ -91,14 +101,17 @@ class SessionStore:
                 else:
                     last_activity = session.get("last_activity") or now
                 created_at = session.get("created_at") or last_activity
-                sessions.insert(0, {
+                new_record = {
                     "session_id": session_id,
                     "working_dir": session.get("working_dir", ""),
-                    "title": session.get("title") or f"会话 {session_id[:8]}…",
+                    "title": explicit_name or session.get("title") or f"会话 {session_id[:8]}…",
                     "created_at": created_at,
                     "last_activity": last_activity,
                     "starred": bool(session.get("starred", False)),
-                })
+                }
+                if explicit_name:
+                    new_record["title_customized"] = True
+                sessions.insert(0, new_record)
 
             data[user_id] = self._prune_sessions(sessions)
             self._write_file(path, data)
@@ -261,6 +274,7 @@ def read_session_metadata(
     """读取单个 Claude JSONL 会话文件的展示元数据"""
     session_id = jsonl_path.stem
     working_dir = os.path.realpath(fallback_working_dir) if fallback_working_dir else ""
+    custom_title = ""
     latest_user_text = ""
     created_at = ""
     last_activity = ""
@@ -293,6 +307,11 @@ def read_session_metadata(
                         created_at = ts
                     last_activity = ts
 
+                if entry.get("type") == "custom-title":
+                    title = _normalize_session_name(entry.get("customTitle", ""))
+                    if title:
+                        custom_title = title
+
                 if entry.get("type") == "user":
                     text = _extract_text_content(entry.get("message", {}).get("content", ""))
                     if text:
@@ -310,7 +329,12 @@ def read_session_metadata(
         except OSError:
             pass
 
-    title = (fallback_title or latest_user_text or f"会话 {session_id[:8]}…").strip()
+    title = (
+        custom_title
+        or fallback_title
+        or latest_user_text
+        or f"会话 {session_id[:8]}…"
+    ).strip()
     title = " ".join(title.split())
     if len(title) > _SESSION_TITLE_MAX:
         title = title[:_SESSION_TITLE_MAX] + "…"
@@ -319,6 +343,7 @@ def read_session_metadata(
         "session_id": session_id,
         "working_dir": working_dir or fallback_working_dir,
         "title": title,
+        "session_name": custom_title,
         "created_at": created_at,
         "last_activity": last_activity,
         "starred": False,
@@ -372,6 +397,12 @@ def load_recoverable_indexed_sessions(indexed_sessions: list[dict]) -> list[dict
 def _merge_session_record(indexed: dict, real: dict) -> dict:
     merged = real.copy()
     merged.update(indexed)
+    indexed_session_name = _normalize_session_name(
+        indexed.get("title", "")
+        if indexed.get("title_customized")
+        else ""
+    )
+    real_session_name = _normalize_session_name(real.get("session_name", ""))
 
     if real.get("working_dir"):
         merged["working_dir"] = real["working_dir"]
@@ -383,8 +414,11 @@ def _merge_session_record(indexed: dict, real: dict) -> dict:
         indexed.get("last_activity", ""),
         real.get("last_activity", ""),
     )
-    if indexed.get("title_customized") and indexed.get("title"):
+    merged["session_name"] = indexed_session_name or real_session_name
+    if indexed_session_name:
         merged["title"] = indexed["title"]
+    elif real_session_name:
+        merged["title"] = real.get("title", "") or real_session_name
     elif not merged.get("title"):
         merged["title"] = real.get("title", "") or indexed.get("title", "")
     merged["starred"] = bool(indexed.get("starred", False))
@@ -402,6 +436,12 @@ def _extract_text_content(content: object) -> str:
         ]
         return "\n".join(parts).strip()
     return ""
+
+
+def _normalize_session_name(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return " ".join(raw.split()).strip()
 
 
 def _normalize_timestamp(raw: str) -> str:

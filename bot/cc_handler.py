@@ -395,21 +395,21 @@ class ClaudeCodeHandler(BotHandler):
         if len(prefix_matches) == 1:
             return prefix_matches[0], ""
 
-        exact_title_matches = [
+        exact_name_matches = [
             session for session in candidates
-            if session.get("title", "").casefold() == arg.casefold()
+            if session.get("session_name", "").casefold() == arg.casefold()
         ]
-        if len(exact_title_matches) == 1:
-            return exact_title_matches[0], ""
+        if len(exact_name_matches) == 1:
+            return exact_name_matches[0], ""
 
-        if len(exact_title_matches) > 1:
-            return None, self._format_resume_ambiguous(arg, exact_title_matches)
+        if len(exact_name_matches) > 1:
+            return None, self._format_resume_ambiguous(arg, exact_name_matches)
         if len(prefix_matches) > 1:
             return None, self._format_resume_ambiguous(arg, prefix_matches)
         return None, f"未找到匹配的会话：`{arg}`"
 
     def _format_resume_ambiguous(self, arg: str, matches: list[dict]) -> str:
-        lines = [f"`{arg}` 匹配到多个会话，请改用更长的 session_id 或准确标题："]
+        lines = [f"`{arg}` 匹配到多个会话，请改用更长的 session_id 或准确会话名："]
         for session in matches[:5]:
             lines.append(
                 f"• `{session['session_id'][:8]}…` | "
