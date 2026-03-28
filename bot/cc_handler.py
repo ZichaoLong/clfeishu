@@ -39,11 +39,13 @@ from bot.stream_parser import (
     render_log_parts,
 )
 from bot import cards
-from bot.cards import _SESSION_INITIAL_COUNT, _SESSION_PAGE_SIZE
 from bot.session_store import (
     SessionStore,
     find_session_jsonl,
+    load_recoverable_indexed_sessions,
+    merge_indexed_sessions_with_real,
     parse_session_rounds,
+    scan_working_dir_sessions,
 )
 from bot.permission_manager import (
     PermissionManager,
@@ -64,6 +66,7 @@ _IDLE_PATCH_INTERVAL = 2.0  # 无新数据时进度提示刷新间隔（秒）
 # 默认配置
 _DEFAULT_TIMEOUT = 600          # 默认超时 10 分钟
 _DEFAULT_MAX_TURNS = 50         # Claude Code 最大轮次
+_DEFAULT_SESSION_LIST_LIMIT = 5 # /session 默认展示最近会话数
 _MAX_QUEUE_SIZE = 10            # 每会话最大排队指令数
 
 
@@ -79,7 +82,8 @@ class ClaudeCodeHandler(BotHandler):
     # detail: /help 中的详细说明
     _SPECIAL_COMMANDS: list[dict] = [
         {"usage": "/new",       "brief": "重置会话",                    "detail": "重置当前会话（清除上下文，开启新对话）"},
-        {"usage": "/session",   "brief": "查看并恢复历史会话",             "detail": "列出最近历史会话，可点击选择恢复"},
+        {"usage": "/session",   "brief": "查看当前目录会话",              "detail": "列出当前目录下最近可恢复会话，可点击选择恢复"},
+        {"usage": "/resume <会话ID或标题>", "brief": "恢复指定会话",      "detail": "按会话 ID、ID 前缀或标题恢复会话，并切换到该会话目录"},
         {"usage": "/star",      "brief": "收藏/取消收藏当前会话",          "detail": "收藏或取消收藏当前会话（收藏后不会被自动清理）"},
         {"usage": "/rename <标题>", "brief": "重命名当前会话",            "detail": "修改当前会话的标题，方便后续查找"},
         {"usage": "/cancel",    "brief": "终止运行中的任务",             "detail": "终止当前正在运行的任务并清空队列"},
@@ -186,6 +190,7 @@ class ClaudeCodeHandler(BotHandler):
                 "permission_timeout": cc.get("permission_timeout", _DEFAULT_PERM_TIMEOUT),
                 "ask_user_timeout": cc.get("ask_user_timeout", _ASK_USER_TIMEOUT),
                 "exit_plan_timeout": cc.get("exit_plan_timeout", _EXIT_PLAN_TIMEOUT),
+                "session_list_limit": cc.get("session_list_limit", _DEFAULT_SESSION_LIST_LIMIT),
                 "models": cc.get("models", DEFAULT_MODELS),
                 "default_model": cc.get("default_model", ""),
                 "claude_env": cc.get("claude_env") or {},
@@ -212,6 +217,7 @@ class ClaudeCodeHandler(BotHandler):
                 "session_id": str(uuid.uuid4()),
                 "session_started": False,
                 "running": False,
+                "cancelled": False,
                 "working_dir": resolve_working_dir(cfg["default_working_dir"]),
                 "last_chat_id": chat_id,
                 "session_perm_mode": init_perm,  # 会话级权限模式: interactive / bypass / accept_edits
@@ -241,6 +247,7 @@ class ClaudeCodeHandler(BotHandler):
         state["session_id"] = str(uuid.uuid4())
         state["session_started"] = False
         state["running"] = False
+        state["cancelled"] = False
         state.get("message_queue", collections.deque()).clear()
         default_perm = self._load_config()["default_perm_mode"]
         # manual_select 模式：暂用 interactive 作为安全默认，后续弹卡片由用户选择
@@ -296,6 +303,176 @@ class ClaudeCodeHandler(BotHandler):
             if m.get("alias") == alias:
                 return m.get("label", alias)
         return alias
+
+    @staticmethod
+    def _normalize_session_dir(raw: str) -> str:
+        return os.path.realpath(raw) if raw else ""
+
+    def _get_session_list_limit(self) -> int:
+        raw_limit = self._load_config().get("session_list_limit", _DEFAULT_SESSION_LIST_LIMIT)
+        try:
+            return max(1, int(raw_limit))
+        except (TypeError, ValueError):
+            return _DEFAULT_SESSION_LIST_LIMIT
+
+    def _get_current_dir_session_candidates(
+        self, user_id: str, working_dir: str,
+    ) -> list[dict]:
+        indexed_sessions = [
+            session
+            for session in self._session_store.load_user_sessions(user_id)
+            if self._normalize_session_dir(session.get("working_dir", "")) == working_dir
+        ]
+        real_sessions = scan_working_dir_sessions(working_dir)
+        return merge_indexed_sessions_with_real(indexed_sessions, real_sessions)
+
+    def _get_resume_candidates(
+        self, user_id: str, working_dir: str,
+    ) -> list[dict]:
+        indexed_sessions = self._session_store.load_user_sessions(user_id)
+        candidates = {
+            session["session_id"]: session
+            for session in load_recoverable_indexed_sessions(indexed_sessions)
+        }
+        for session in self._get_current_dir_session_candidates(user_id, working_dir):
+            candidates.setdefault(session["session_id"], session)
+        return sorted(
+            candidates.values(),
+            key=lambda session: session.get("last_activity", ""),
+            reverse=True,
+        )
+
+    def _build_sessions_card_for_dir(
+        self, user_id: str, current_session_id: str, working_dir: str,
+    ) -> tuple[Optional[dict], int]:
+        sessions = self._get_current_dir_session_candidates(user_id, working_dir)
+        if not sessions:
+            return None, 0
+        visible_sessions = sessions[:self._get_session_list_limit()]
+        return (
+            cards.build_sessions_card(
+                visible_sessions,
+                current_session_id,
+                working_dir,
+                len(sessions),
+            ),
+            len(sessions),
+        )
+
+    def _build_current_dir_sessions_card(
+        self, user_id: str, state: dict,
+    ) -> tuple[Optional[dict], int]:
+        return self._build_sessions_card_for_dir(
+            user_id,
+            state["session_id"],
+            state["working_dir"],
+        )
+
+    def _find_session_by_id(self, sessions: list[dict], session_id: str) -> Optional[dict]:
+        return next(
+            (session for session in sessions if session.get("session_id") == session_id),
+            None,
+        )
+
+    def _ensure_session_record(self, user_id: str, session: dict) -> None:
+        if session.get("session_id"):
+            self._session_store.import_session_record(user_id, session, touch=True)
+
+    def _match_resume_candidate(
+        self, arg: str, candidates: list[dict],
+    ) -> tuple[Optional[dict], str]:
+        exact_id_matches = [
+            session for session in candidates
+            if session.get("session_id", "") == arg
+        ]
+        if len(exact_id_matches) == 1:
+            return exact_id_matches[0], ""
+
+        prefix_matches = [
+            session for session in candidates
+            if session.get("session_id", "").startswith(arg)
+        ]
+        if len(prefix_matches) == 1:
+            return prefix_matches[0], ""
+
+        exact_title_matches = [
+            session for session in candidates
+            if session.get("title", "").casefold() == arg.casefold()
+        ]
+        if len(exact_title_matches) == 1:
+            return exact_title_matches[0], ""
+
+        if len(exact_title_matches) > 1:
+            return None, self._format_resume_ambiguous(arg, exact_title_matches)
+        if len(prefix_matches) > 1:
+            return None, self._format_resume_ambiguous(arg, prefix_matches)
+        return None, f"未找到匹配的会话：`{arg}`"
+
+    def _format_resume_ambiguous(self, arg: str, matches: list[dict]) -> str:
+        lines = [f"`{arg}` 匹配到多个会话，请改用更长的 session_id 或准确标题："]
+        for session in matches[:5]:
+            lines.append(
+                f"• `{session['session_id'][:8]}…` | "
+                f"`{display_path(session.get('working_dir', ''))}` | "
+                f"{session.get('title', '（无标题）')}"
+            )
+        return "\n".join(lines)
+
+    def _restore_session(
+        self, user_id: str, chat_id: str, session: dict,
+    ) -> tuple[bool, str]:
+        state = self._get_state(user_id, chat_id)
+        if state.get("running"):
+            return False, "任务运行中，无法切换会话"
+
+        target_sid = session.get("session_id", "")
+        if not target_sid:
+            return False, "无效的会话 ID"
+
+        target_dir = resolve_working_dir(session.get("working_dir", ""))
+        if target_sid == state["session_id"] and target_dir == state["working_dir"]:
+            return False, "当前会话无需恢复"
+        if not os.path.isdir(target_dir):
+            return False, f"工作目录已不存在: {target_dir}，请使用 /cd 切换到有效目录"
+
+        jsonl_path = find_session_jsonl(target_sid, target_dir)
+        if not jsonl_path:
+            return False, "目标会话已不可恢复，对应 JSONL 文件不存在"
+
+        self._kill_process(user_id, chat_id)
+        state["session_id"] = target_sid
+        state["working_dir"] = target_dir
+        state["running"] = False
+        state["cancelled"] = False
+        state["session_started"] = True
+        state.get("message_queue", collections.deque()).clear()
+        default_perm = self._load_config()["default_perm_mode"]
+        state["session_perm_mode"] = "interactive" if default_perm == "manual_select" else default_perm
+        state["session_model"] = self._load_config()["default_model"]
+        self._ensure_session_record(
+            user_id,
+            {
+                **session,
+                "session_id": target_sid,
+                "working_dir": target_dir,
+            },
+        )
+
+        logger.info(
+            "[CC] 用户恢复会话: user=%s, session=%s, dir=%s",
+            user_id, target_sid[:8], target_dir,
+        )
+
+        rounds = parse_session_rounds(jsonl_path, HISTORY_PREVIEW_ROUNDS)
+        if rounds:
+            card = cards.build_history_preview_card(target_sid, rounds)
+            self.bot.reply_card(chat_id, card)
+
+        self._send_perm_select_card_if_manual(chat_id, user_id)
+        return True, (
+            f"已切换到会话 {target_sid[:8]}…\n"
+            f"工作目录: {display_path(target_dir)}"
+        )
 
     # ---- 子进程管理 ----
 
@@ -1074,15 +1251,32 @@ class ClaudeCodeHandler(BotHandler):
 
         # 5. 特殊指令：历史会话
         if text == "/session":
-            sessions = self._session_store.load_user_sessions(user_id)
-            if not sessions:
+            card, _ = self._build_current_dir_sessions_card(user_id, state)
+            if not card:
                 self.bot.reply(
                     chat_id,
-                    "暂无历史会话记录。完成第一次任务后将自动记录，可在此查看并恢复。",
+                    f"当前目录暂无可恢复会话：`{display_path(state['working_dir'])}`",
                 )
                 return
-            card = cards.build_sessions_card(sessions, state["session_id"])
             self.bot.send_message(chat_id, "interactive", json.dumps(card))
+            return
+
+        if text == "/resume":
+            self.bot.reply(chat_id, "用法: `/resume <session_id 或 session_name>`")
+            return
+
+        if text.startswith("/resume "):
+            arg = text[len("/resume "):].strip()
+            if not arg:
+                self.bot.reply(chat_id, "用法: `/resume <session_id 或 session_name>`")
+                return
+            candidates = self._get_resume_candidates(user_id, state["working_dir"])
+            target_session, error = self._match_resume_candidate(arg, candidates)
+            if not target_session:
+                self.bot.reply(chat_id, error)
+                return
+            _, message = self._restore_session(user_id, chat_id, target_session)
+            self.bot.reply(chat_id, message)
             return
 
         # 5a. 特殊指令：收藏/取消收藏当前会话
@@ -1263,15 +1457,34 @@ class ClaudeCodeHandler(BotHandler):
                 if not new_title:
                     return self.bot.make_card_response(toast="请输入新标题")
                 state = self._get_state(user_id, chat_id)
-                target_sid = state.get("_pending_rename", "")
+                pending_rename = state.get("_pending_rename")
+                if isinstance(pending_rename, dict):
+                    target_sid = pending_rename.get("session_id", "")
+                    target_dir = self._normalize_session_dir(
+                        pending_rename.get("working_dir", state["working_dir"]),
+                    ) or state["working_dir"]
+                else:
+                    target_sid = pending_rename or ""
+                    target_dir = state["working_dir"]
                 if not target_sid:
                     return self.bot.make_card_response(toast="无效的会话 ID")
+                candidate = self._find_session_by_id(
+                    self._get_current_dir_session_candidates(user_id, target_dir),
+                    target_sid,
+                )
+                if candidate:
+                    self._ensure_session_record(user_id, candidate)
                 ok = self._session_store.rename_session(user_id, target_sid, new_title)
                 if not ok:
                     return self.bot.make_card_response(toast="重命名失败，会话可能已不存在")
                 state.pop("_pending_rename", None)
-                sessions = self._session_store.load_user_sessions(user_id)
-                card = cards.build_sessions_card(sessions, state["session_id"])
+                card, _ = self._build_sessions_card_for_dir(
+                    user_id,
+                    state["session_id"],
+                    target_dir,
+                )
+                if not card:
+                    return self.bot.make_card_response(toast=f"已重命名 {target_sid[:8]}…")
                 return self.bot.make_card_response(card=card, toast=f"已重命名 {target_sid[:8]}…")
 
             # 计划拒绝表单：input name 为 plan_reject_reason
@@ -1487,84 +1700,73 @@ class ClaudeCodeHandler(BotHandler):
                 user_id, chat_id, request_id, question_index, custom_answer,
             )
 
-        if action == "show_more_sessions":
-            state = self._get_state(user_id, chat_id)
-            sessions = self._session_store.load_user_sessions(user_id)
-            if not sessions:
-                return self.bot.make_card_response(toast="暂无历史会话记录")
-            next_count = action_value.get("show_count", _SESSION_INITIAL_COUNT + _SESSION_PAGE_SIZE)
-            card = cards.build_sessions_card(sessions, state["session_id"], show_count=next_count)
-            return self.bot.make_card_response(card=card)
-
         if action == "resume_session":
-            state = self._get_state(user_id, chat_id)
-            if state.get("running"):
-                return self.bot.make_card_response(toast="任务运行中，无法切换会话")
             target_sid = action_value.get("session_id", "")
             target_dir = action_value.get("working_dir", "")
             if not target_sid:
                 return self.bot.make_card_response(toast="无效的会话 ID")
-            if target_sid == state["session_id"]:
-                return self.bot.make_card_response(toast="当前会话无需恢复")
-            # 校验工作目录是否存在
-            resolved_dir = resolve_working_dir(target_dir)
-            if not os.path.isdir(resolved_dir):
-                return self.bot.make_card_response(
-                    toast=f"工作目录已不存在: {resolved_dir}，请使用 /cd 切换到有效目录"
-                )
-            # 终止旧进程并切换到目标会话
-            self._kill_process(user_id, chat_id)
-            state["session_id"] = target_sid
-            state["working_dir"] = resolved_dir
-            state["running"] = False
-            default_perm = self._load_config()["default_perm_mode"]
-            state["session_perm_mode"] = "interactive" if default_perm == "manual_select" else default_perm
-            state["session_model"] = self._load_config()["default_model"]
-            # 根据 JSONL 文件是否存在判断会话是否真正启动过
-            # 空会话（仅 rename/star 过）没有 JSONL 文件，不能用 --resume
-            jsonl_path = find_session_jsonl(target_sid, target_dir)
-            state["session_started"] = jsonl_path is not None
-            logger.info(
-                "[CC] 用户恢复历史会话: user=%s, session=%s, dir=%s, has_jsonl=%s",
-                user_id, target_sid[:8], target_dir, jsonl_path is not None,
+            state = self._get_state(user_id, chat_id)
+            search_dir = self._normalize_session_dir(target_dir) or state["working_dir"]
+            candidate = self._find_session_by_id(
+                self._get_current_dir_session_candidates(user_id, search_dir),
+                target_sid,
             )
-            # 发送历史对话预览卡片
-            if jsonl_path:
-                rounds = parse_session_rounds(jsonl_path, HISTORY_PREVIEW_ROUNDS)
-                if rounds:
-                    card = cards.build_history_preview_card(target_sid, rounds)
-                    self.bot.reply_card(chat_id, card)
-            self._send_perm_select_card_if_manual(chat_id, user_id)
-            return self.bot.make_card_response(
-                toast=f"已切换到会话 {target_sid[:8]}…，发送消息继续"
+            if not candidate:
+                return self.bot.make_card_response(toast="会话不存在，或已不在该目录下")
+            _, message = self._restore_session(
+                user_id,
+                chat_id,
+                candidate,
             )
+            return self.bot.make_card_response(toast=message)
 
         if action == "toggle_star_session":
             target_sid = action_value.get("session_id", "")
+            target_dir = action_value.get("working_dir", "")
             if not target_sid:
                 return self.bot.make_card_response(toast="无效的会话 ID")
+            state = self._get_state(user_id, chat_id)
+            candidate = self._find_session_by_id(
+                self._get_current_dir_session_candidates(
+                    user_id,
+                    self._normalize_session_dir(target_dir) or state["working_dir"],
+                ),
+                target_sid,
+            )
+            if candidate:
+                self._ensure_session_record(user_id, candidate)
             new_starred = self._session_store.toggle_star(user_id, target_sid)
             if new_starred is None:
                 return self.bot.make_card_response(toast="会话不存在")
-            # 刷新会话列表卡片
-            state = self._get_state(user_id, chat_id)
-            sessions = self._session_store.load_user_sessions(user_id)
-            show_count = action_value.get("show_count", _SESSION_INITIAL_COUNT)
-            card = cards.build_sessions_card(sessions, state["session_id"], show_count=show_count)
+            card, _ = self._build_sessions_card_for_dir(
+                user_id,
+                state["session_id"],
+                self._normalize_session_dir(target_dir) or state["working_dir"],
+            )
             tip = "已收藏" if new_starred else "已取消收藏"
+            if not card:
+                return self.bot.make_card_response(toast=f"{tip} {target_sid[:8]}…")
             return self.bot.make_card_response(card=card, toast=f"{tip} {target_sid[:8]}…")
 
         if action == "show_rename_form":
             target_sid = action_value.get("session_id", "")
+            target_dir = action_value.get("working_dir", "")
             if not target_sid:
                 return self.bot.make_card_response(toast="无效的会话 ID")
-            sessions = self._session_store.load_user_sessions(user_id)
-            target = next((s for s in sessions if s["session_id"] == target_sid), None)
+            state = self._get_state(user_id, chat_id)
+            search_dir = self._normalize_session_dir(target_dir) or state["working_dir"]
+            target = self._find_session_by_id(
+                self._get_current_dir_session_candidates(user_id, search_dir),
+                target_sid,
+            )
             if not target:
                 return self.bot.make_card_response(toast="会话不存在")
+            self._ensure_session_record(user_id, target)
             # 暂存待重命名的 session_id，用于表单提交时读取
-            state = self._get_state(user_id, chat_id)
-            state["_pending_rename"] = target_sid
+            state["_pending_rename"] = {
+                "session_id": target_sid,
+                "working_dir": search_dir,
+            }
             card = cards.build_rename_card(target)
             return self.bot.make_card_response(card=card)
 
@@ -1574,27 +1776,72 @@ class ClaudeCodeHandler(BotHandler):
             if not new_title:
                 return self.bot.make_card_response(toast="请输入新标题")
             target_sid = action_value.get("session_id", "")
+            action_target_dir = self._normalize_session_dir(action_value.get("working_dir", ""))
             if not target_sid:
                 # 飞书表单提交可能丢失 button.value，从 state 回退
                 state = self._get_state(user_id, chat_id)
-                target_sid = state.get("_pending_rename", "")
+                pending_rename = state.get("_pending_rename")
+                if isinstance(pending_rename, dict):
+                    target_sid = pending_rename.get("session_id", "")
+                    target_dir = self._normalize_session_dir(
+                        pending_rename.get("working_dir", state["working_dir"]),
+                    ) or state["working_dir"]
+                else:
+                    target_sid = pending_rename or ""
+                    target_dir = state["working_dir"]
+            else:
+                state = self._get_state(user_id, chat_id)
+                pending_rename = state.get("_pending_rename")
+                if action_target_dir:
+                    target_dir = action_target_dir
+                elif isinstance(pending_rename, dict):
+                    target_dir = self._normalize_session_dir(
+                        pending_rename.get("working_dir", state["working_dir"]),
+                    ) or state["working_dir"]
+                else:
+                    target_dir = state["working_dir"]
             if not target_sid:
                 return self.bot.make_card_response(toast="无效的会话 ID")
+            candidate = self._find_session_by_id(
+                self._get_current_dir_session_candidates(user_id, target_dir),
+                target_sid,
+            )
+            if candidate:
+                self._ensure_session_record(user_id, candidate)
             ok = self._session_store.rename_session(user_id, target_sid, new_title)
             if not ok:
                 return self.bot.make_card_response(toast="重命名失败，会话可能已不存在")
             # 清除暂存状态，刷新会话列表
-            state = self._get_state(user_id, chat_id)
             state.pop("_pending_rename", None)
-            sessions = self._session_store.load_user_sessions(user_id)
-            card = cards.build_sessions_card(sessions, state["session_id"])
+            card, _ = self._build_sessions_card_for_dir(
+                user_id,
+                state["session_id"],
+                target_dir,
+            )
+            if not card:
+                return self.bot.make_card_response(toast=f"已重命名 {target_sid[:8]}…")
             return self.bot.make_card_response(card=card, toast=f"已重命名 {target_sid[:8]}…")
 
         if action == "cancel_rename":
             state = self._get_state(user_id, chat_id)
+            pending_rename = state.get("_pending_rename")
+            action_target_dir = self._normalize_session_dir(action_value.get("working_dir", ""))
+            if action_target_dir:
+                target_dir = action_target_dir
+            elif isinstance(pending_rename, dict):
+                target_dir = self._normalize_session_dir(
+                    pending_rename.get("working_dir", state["working_dir"]),
+                ) or state["working_dir"]
+            else:
+                target_dir = state["working_dir"]
             state.pop("_pending_rename", None)
-            sessions = self._session_store.load_user_sessions(user_id)
-            card = cards.build_sessions_card(sessions, state["session_id"])
+            card, _ = self._build_sessions_card_for_dir(
+                user_id,
+                state["session_id"],
+                target_dir,
+            )
+            if not card:
+                return self.bot.make_card_response()
             return self.bot.make_card_response(card=card)
 
         return P2CardActionTriggerResponse()

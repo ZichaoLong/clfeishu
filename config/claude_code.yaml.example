@@ -17,6 +17,7 @@
 # permission_timeout: 120             # 默认值: 120（普通权限确认等待用户决策的秒数）
 # ask_user_timeout: 300               # 默认值: 300（AskUserQuestion 每题超时秒数）
 # exit_plan_timeout: 600              # 默认值: 600（ExitPlanMode 审批超时秒数）
+# session_list_limit: 5               # 默认值: 5（/session 最多显示最近几个当前目录会话）
 
 # Claude 子进程额外环境变量
 # 用于配置 API 地址、代理等，等效于 `env KEY=VALUE claude ...`

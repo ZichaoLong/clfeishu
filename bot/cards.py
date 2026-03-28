@@ -15,10 +15,6 @@ from bot.constants import (
     display_path,
 )
 
-# 会话列表分页控制
-_SESSION_INITIAL_COUNT = 5   # /session 初始显示会话数
-_SESSION_PAGE_SIZE = 10      # "显示更多" 每次增加的会话数
-
 # 历史预览单条消息最大展示字符数
 _HISTORY_TEXT_MAX = 300
 
@@ -638,6 +634,7 @@ def build_session_row(session: dict, current_session_id: str) -> list[dict]:
                         "action": "toggle_star_session",
                         "plugin": KEYWORD,
                         "session_id": sid,
+                        "working_dir": session.get("working_dir", ""),
                     },
                 },
                 {
@@ -648,6 +645,7 @@ def build_session_row(session: dict, current_session_id: str) -> list[dict]:
                         "action": "show_rename_form",
                         "plugin": KEYWORD,
                         "session_id": sid,
+                        "working_dir": session.get("working_dir", ""),
                     },
                 },
             ],
@@ -659,68 +657,39 @@ def build_session_row(session: dict, current_session_id: str) -> list[dict]:
 def build_sessions_card(
     sessions: list[dict],
     current_session_id: str,
-    show_count: int = _SESSION_INITIAL_COUNT,
+    working_dir: str,
+    total_count: int,
 ) -> dict:
-    """构造历史会话选择卡片
+    """构造当前目录会话选择卡片
 
     Args:
-        sessions: 全部会话列表（已按 last_activity 倒序）
+        sessions: 当前卡片实际展示的会话列表（已按 last_activity 倒序）
         current_session_id: 当前会话 ID，用于高亮标记
-        show_count: 本次显示的未收藏会话数量（收藏会话始终全部显示）
+        working_dir: 当前工作目录
+        total_count: 当前目录下真实可恢复会话总数
     """
-    starred = [s for s in sessions if s.get("starred")]
-    unstarred = [s for s in sessions if not s.get("starred")]
+    working_dir_display = display_path(working_dir) or working_dir or "."
+    shown_count = len(sessions)
 
     elements: list[dict] = [
         {
             "tag": "markdown",
-            "content": "点击选择要恢复的会话（将替换当前会话上下文）",
+            "content": (
+                f"当前目录：`{working_dir_display}`\n"
+                f"点击选择要恢复的会话（将切换会话并同步切换目录）。\n"
+                f"当前仅显示最近 {shown_count} / {total_count} 个真实可恢复会话。"
+            ),
         },
         {"tag": "hr"},
     ]
 
-    # 收藏会话分区（全部显示，不分页）
-    if starred:
-        elements.append({
-            "tag": "markdown",
-            "content": "**⭐ 收藏会话**",
-        })
-        for session in starred:
-            elements.extend(build_session_row(session, current_session_id))
-        # 有未收藏会话时，显示分区标题
-        if unstarred:
-            elements.append({
-                "tag": "markdown",
-                "content": "**📋 全部会话**",
-            })
-
-    # 未收藏会话分区（分页显示）
-    visible_unstarred = unstarred[:show_count]
-    for session in visible_unstarred:
+    for session in sessions:
         elements.extend(build_session_row(session, current_session_id))
-
-    # 还有更多未收藏会话时，添加"显示更多"按钮
-    remaining = len(unstarred) - show_count
-    if remaining > 0:
-        next_count = show_count + _SESSION_PAGE_SIZE
-        elements.append({
-            "tag": "action",
-            "actions": [{
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": f"显示更多（还有 {remaining} 个）"},
-                "type": "default",
-                "value": {
-                    "action": "show_more_sessions",
-                    "plugin": KEYWORD,
-                    "show_count": next_count,
-                },
-            }],
-        })
 
     return {
         "config": {"wide_screen_mode": True},
         "header": {
-            "title": {"tag": "plain_text", "content": "Claude Code 历史会话"},
+            "title": {"tag": "plain_text", "content": "Claude Code 当前目录会话"},
             "template": "blue",
         },
         "elements": elements,
@@ -769,6 +738,7 @@ def build_rename_card(session: dict) -> dict:
                             "action": "rename_session",
                             "plugin": KEYWORD,
                             "session_id": sid,
+                            "working_dir": session.get("working_dir", ""),
                         },
                     },
                 ],
@@ -782,6 +752,7 @@ def build_rename_card(session: dict) -> dict:
                     "value": {
                         "action": "cancel_rename",
                         "plugin": KEYWORD,
+                        "working_dir": session.get("working_dir", ""),
                     },
                 }],
             },
