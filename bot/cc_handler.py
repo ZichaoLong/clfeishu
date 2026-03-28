@@ -49,6 +49,8 @@ from bot.permission_manager import (
     PermissionManager,
     _DEFAULT_PERM_PORT,
     _DEFAULT_PERM_TIMEOUT,
+    _ASK_USER_TIMEOUT,
+    _EXIT_PLAN_TIMEOUT,
     is_within_working_dir,
 )
 
@@ -120,7 +122,6 @@ class ClaudeCodeHandler(BotHandler):
                 data_dir=self._data_dir,
                 load_config=self._load_config,
                 get_state=self._get_state,
-                send_card=lambda chat_id, content: self.bot.send_message(chat_id, "interactive", content),
                 send_card_get_id=lambda chat_id, content: self.bot.send_message_get_id(chat_id, "interactive", content),
                 urgent_message=lambda msg_id, user_ids: self.bot.urgent_message(msg_id, user_ids),
             )
@@ -170,7 +171,7 @@ class ClaudeCodeHandler(BotHandler):
             if self._config_dir is not None:
                 import yaml
                 path = self._config_dir / "claude_code.yaml"
-                cc = yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else {}
+                cc = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}) if path.exists() else {}
             else:
                 cc = load_config_file("claude_code")
             self._raw_yaml = cc  # 保留完整 YAML，供子类扩展读取
@@ -183,6 +184,8 @@ class ClaudeCodeHandler(BotHandler):
                 "run_as_user": cc.get("run_as_user", ""),
                 "permission_server_port": cc.get("permission_server_port", _DEFAULT_PERM_PORT),
                 "permission_timeout": cc.get("permission_timeout", _DEFAULT_PERM_TIMEOUT),
+                "ask_user_timeout": cc.get("ask_user_timeout", _ASK_USER_TIMEOUT),
+                "exit_plan_timeout": cc.get("exit_plan_timeout", _EXIT_PLAN_TIMEOUT),
                 "models": cc.get("models", DEFAULT_MODELS),
                 "default_model": cc.get("default_model", ""),
                 "claude_env": cc.get("claude_env") or {},
@@ -213,7 +216,7 @@ class ClaudeCodeHandler(BotHandler):
                 "last_chat_id": chat_id,
                 "session_perm_mode": init_perm,  # 会话级权限模式: interactive / bypass / accept_edits
                 "session_model": cfg["default_model"],  # 会话级模型: "" 表示 CLI 默认
-                "perm_timeout_count": 0,  # 当前任务中权限确认超时次数
+                "perm_timeout_count": 0,  # 当前任务中交互请求超时次数
                 "message_queue": collections.deque(),  # 排队中的用户指令
             }
         return self.user_states[key]
@@ -701,13 +704,12 @@ class ClaudeCodeHandler(BotHandler):
             if cost_info:
                 reply_text += f"\n\n---\n{cost_info}"
 
-            # 如果本次任务中发生过权限确认超时，追加警告
+            # 如果本次任务中发生过交互请求超时，追加警告
             timeout_count = state.get("perm_timeout_count", 0)
             if timeout_count > 0:
-                perm_timeout = self._load_config()["permission_timeout"]
                 reply_text += (
-                    f"\n\n---\n⚠️ 本次任务中有 {timeout_count} 次权限确认超时"
-                    f"（{perm_timeout}s），操作已自动拒绝"
+                    f"\n\n---\n⚠️ 本次任务中有 {timeout_count} 次交互请求超时，"
+                    "相关操作已自动拒绝"
                 )
 
             if message_id:

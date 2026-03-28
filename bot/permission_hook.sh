@@ -2,8 +2,8 @@
 # Claude Code PreToolUse Hook 脚本
 #
 # 由 Claude Code 在工具调用前自动调用（PreToolUse 事件）。
-# 从 stdin 读取权限请求 JSON，通过 curl 转发给飞书机器人的权限确认服务器，
-# 阻塞等待用户在飞书中点击「允许」或「拒绝」。
+# 从 stdin 读取权限请求 JSON，通过 curl 转发给飞书机器人的本地交互服务器，
+# 阻塞等待用户在飞书中确认、回答或审批。
 #
 # 退出码:
 #   0 = 允许工具调用继续
@@ -185,16 +185,16 @@ fi
 PORT=$(cat "$PORT_FILE")
 _log "端口文件读取成功: port=${PORT}"
 
-# 读取超时值：由机器人进程写入，与 permission_timeout 配置保持一致
-# curl --max-time 需设置为 超时值+10 秒，留余量给服务器返回响应
+# 读取 hook 等待上限：由机器人进程写入，需覆盖最长的交互式权限等待时间
+# curl --max-time 需设置为 hook 等待上限 + 10 秒，留余量给服务器返回响应
 TIMEOUT_FILE="${DATA_DIR}/.feishu_perm_timeout"
 if [ -f "$TIMEOUT_FILE" ]; then
-    PERM_TIMEOUT=$(cat "$TIMEOUT_FILE")
+    HOOK_WAIT_LIMIT=$(cat "$TIMEOUT_FILE")
 else
-    PERM_TIMEOUT=120  # 默认值与 config/claude_code.yaml.example 一致
+    HOOK_WAIT_LIMIT=900  # 覆盖默认的普通权限/AskUserQuestion/ExitPlanMode 最长等待
 fi
-CURL_MAX_TIME=$((PERM_TIMEOUT + 10))
-_log "超时配置: perm_timeout=${PERM_TIMEOUT}s, curl_max_time=${CURL_MAX_TIME}s"
+CURL_MAX_TIME=$((HOOK_WAIT_LIMIT + 10))
+_log "超时配置: hook_wait_limit=${HOOK_WAIT_LIMIT}s, curl_max_time=${CURL_MAX_TIME}s"
 
 # curl 错误日志文件（超过 100KB 时自动截断，避免无限增长）
 CURL_ERR_FILE="${DATA_DIR}/feishu_hook_curl_err.log"
@@ -219,9 +219,9 @@ fi
 # curl 失败处理：区分超时（服务器可达但等待过久）与连接失败（服务器未运行）
 if [ -z "$RESPONSE" ]; then
     if [ $CURL_EXIT -eq 28 ]; then
-        # exit 28 = 超时：服务器可达但在超时时间内未响应，拒绝操作以保证安全
-        _log "curl 超时 (exit=28)，权限确认等待超时，拒绝操作"
-        echo "权限确认等待超时（${PERM_TIMEOUT}s），操作已拒绝" >&2
+        # exit 28 = 超时：服务器可达但在 hook 等待上限内未响应，拒绝操作以保证安全
+        _log "curl 超时 (exit=28)，等待交互响应超时，拒绝操作"
+        echo "权限服务响应超时（hook 等待上限 ${HOOK_WAIT_LIMIT}s），操作已拒绝" >&2
         exit 2
     fi
     # 端口文件存在但服务器不可达（连接拒绝等）：
@@ -241,7 +241,7 @@ _log "解析结果: decision=${DECISION}, reason=${REASON}"
 
 if [ "$DECISION" = "allow" ]; then
     _log "决策: 允许 (reason=${REASON})"
-    # 若有 reason（如 AskUserQuestion 的用户回答），输出到 stdout 供 Claude 读取
+    # 若未来 allow 决策携带附加说明，则输出到 stdout 供 Claude 读取。
     if [ -n "$REASON" ]; then
         echo "$REASON"
     fi

@@ -1,23 +1,22 @@
 # feishu-cc 配置
-claude_path: "/usr/bin/claude"        # Claude Code CLI 路径
-default_working_dir: ""               # 默认工作目录（空=服务进程当前目录）
-timeout: 600                          # 单次执行超时（秒）
-default_perm_mode: "interactive"      # 新会话默认权限模式，可选值：
-                                      #   interactive   - 所有操作通过飞书卡片确认（默认）
-                                      #   accept_edits  - 工作目录内文件修改自动放行，其余仍需确认
-                                      #   bypass        - 所有操作自动放行（危险，慎用）
-                                      #   manual_select - 新会话创建后弹出权限选择卡片，由用户手动选择
-max_turns: 50                         # Claude Code 最大轮次
-run_as_user: ""                       # 以指定用户身份运行 claude 子进程
-                                      # 主要场景：feishu-cc 服务本身以 root 运行（如 Docker 容器内），
-                                      # 而 Claude Code 不允许在 root 用户下执行。
-                                      # 填写后，服务进程仍以 root 运行，但 claude 子进程会切换到
-                                      # 指定用户（setuid/setgid），并使用该用户的 HOME 目录读取
-                                      # .claude/ 中的鉴权和配置文件。
-                                      # 服务以非 root 用户运行时无需填写此项。
-                                      # 示例：run_as_user: "ubuntu"
-permission_server_port: 0             # 权限确认 HTTP 服务器端口（0=OS 自动分配空闲端口）
-permission_timeout: 120               # 用户确认超时秒数，超时自动拒绝
+# 以下配置均为可选；未填写时使用代码内默认值。
+#
+# claude_path: "/usr/bin/claude"      # 默认值: "/usr/bin/claude"
+# default_working_dir: ""             # 默认值: ""（空=服务进程当前目录）
+# timeout: 600                        # 默认值: 600（单次执行超时，秒）
+# default_perm_mode: "interactive"    # 默认值: "interactive"
+#                                    # 可选值:
+#                                    #   interactive   - 所有操作通过飞书卡片确认（默认）
+#                                    #   accept_edits  - 工作目录内文件修改自动放行，其余仍需确认
+#                                    #   bypass        - 所有操作自动放行（危险，慎用）
+#                                    #   manual_select - 新会话创建后弹出权限选择卡片，由用户手动选择
+# max_turns: 50                       # 默认值: 50
+# run_as_user: ""                     # 默认值: ""（仅服务进程以 root 运行时常用）
+#                                    # Claude 子进程将切换到该用户并使用其 HOME/.claude 配置
+# permission_server_port: 0           # 默认值: 0（由 OS 自动分配空闲端口）
+# permission_timeout: 120             # 默认值: 120（普通权限确认等待用户决策的秒数）
+# ask_user_timeout: 300               # 默认值: 300（AskUserQuestion 每题超时秒数）
+# exit_plan_timeout: 600              # 默认值: 600（ExitPlanMode 审批超时秒数）
 
 # Claude 子进程额外环境变量
 # 用于配置 API 地址、代理等，等效于 `env KEY=VALUE claude ...`
@@ -33,4 +32,4 @@ permission_timeout: 120               # 用户确认超时秒数，超时自动�
 #   - alias: "opus"
 #     label: "Opus"
 #     desc: "最强推理能力，适合复杂架构和疑难问题"
-# default_model: ""
+# default_model: ""                   # 默认值: ""（使用 CLI 默认模型）

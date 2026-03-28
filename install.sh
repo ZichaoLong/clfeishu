@@ -112,7 +112,7 @@ else
     cp "$INSTALL_DIR/config/claude_code.yaml.example" "$CONFIG_DIR/claude_code.yaml"
     # 如果找到了 claude 路径，写入配置
     if [ "$CLAUDE_PATH" != "claude" ]; then
-        sed -i "s|^claude_path:.*|claude_path: \"$CLAUDE_PATH\"|" "$CONFIG_DIR/claude_code.yaml" 2>/dev/null || true
+        sed -i -E "s|^#?[[:space:]]*claude_path:.*|claude_path: \"$CLAUDE_PATH\"|" "$CONFIG_DIR/claude_code.yaml" 2>/dev/null || true
     fi
     _green "  ✓ 已创建 ~/.config/feishu-cc/claude_code.yaml"
 fi

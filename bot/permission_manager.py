@@ -26,6 +26,7 @@ _DEFAULT_PERM_PORT = 9876       # 权限确认 HTTP 服务器默认端口
 _DEFAULT_PERM_TIMEOUT = 120     # 用户确认超时（秒）
 _ASK_USER_TIMEOUT = 300         # AskUserQuestion 用户响应超时（秒）
 _EXIT_PLAN_TIMEOUT = 600        # ExitPlanMode 用户审批超时（秒）
+_ASK_USER_MAX_QUESTIONS = 5     # AskUserQuestion 最多问题数（用于 hook 等待上限估算）
 
 import threading
 
@@ -116,7 +117,6 @@ class PermissionManager:
     通过回调函数与处理器解耦：
     - get_state: 获取用户会话状态
     - load_config: 获取配置
-    - send_card: 发送飞书卡片消息
     - send_card_get_id: 发送飞书卡片消息并返回 message_id
     - urgent_message: 对已有消息发送应用内加急通知
     """
@@ -126,14 +126,12 @@ class PermissionManager:
         data_dir: pathlib.Path,
         load_config: Callable[[], dict],
         get_state: Callable[[str, str], dict],  # (user_id, chat_id) -> state
-        send_card: Callable[[str, str], None],
         send_card_get_id: Callable[[str, str], Optional[str]],
         urgent_message: Optional[Callable[[str, list[str]], bool]] = None,
     ):
         self._data_dir = data_dir
         self._load_config = load_config
         self._get_state = get_state
-        self._send_card = send_card
         self._send_card_get_id = send_card_get_id
         self._urgent_message = urgent_message
 
@@ -272,7 +270,7 @@ class PermissionManager:
                 return
             card = cards.build_ask_user_card(request_id, questions)
             # 超时按问题数量缩放
-            timeout = _ASK_USER_TIMEOUT * len(questions)
+            timeout = self._load_config()["ask_user_timeout"] * len(questions)
             if self._server:
                 self._server.set_request_timeout(request_id, timeout)
             # 使用 send_card_get_id 检测发送是否成功
@@ -303,7 +301,8 @@ class PermissionManager:
                 )
                 if self._server:
                     self._server.resolve_request(
-                        request_id, "deny",
+                        request_id,
+                        "deny",
                         reason="无法向用户发送问题卡片，请根据上下文自行做出最合理的判断。",
                     )
             return
@@ -339,7 +338,9 @@ class PermissionManager:
             allowed_prompts = tool_input.get("allowedPrompts", [])
             card = cards.build_plan_approval_card(request_id, plan_content, allowed_prompts)
             if self._server:
-                self._server.set_request_timeout(request_id, _EXIT_PLAN_TIMEOUT)
+                self._server.set_request_timeout(
+                    request_id, self._load_config()["exit_plan_timeout"]
+                )
             msg_id = self._send_card_get_id(chat_id, card)
             if msg_id:
                 state = self._get_state(user_id, chat_id)
@@ -396,14 +397,27 @@ class PermissionManager:
             request_id, tool_name, tool_input, show_accept_edits_option, effective_working_dir
         )
         try:
-            self._send_card(chat_id, card)
+            msg_id = self._send_card_get_id(chat_id, card)
+        except Exception as e:
+            logger.error("[CC] 发送权限确认卡片失败: %s", e, exc_info=True)
+            raise
+
+        if msg_id:
             logger.info(
                 "[CC] 已发送权限确认卡片: user=%s, tool=%s, request=%s",
                 user_id, tool_name, request_id[:8],
             )
-        except Exception as e:
-            logger.error("[CC] 发送权限确认卡片失败: %s", e, exc_info=True)
-            raise
+            return
+
+        logger.error(
+            "[CC] 权限确认卡片发送失败: user=%s, tool=%s, request=%s",
+            user_id, tool_name, request_id[:8],
+        )
+        if self._server:
+            self._server.resolve_request(
+                request_id, "deny",
+                reason="无法向用户发送权限确认卡片。为保证安全，本次操作已自动拒绝，请稍后重试。",
+            )
 
     def on_permission_timeout(
         self,
@@ -413,11 +427,11 @@ class PermissionManager:
         tool_name: str,
         timeout: int,
     ) -> None:
-        """权限确认超时回调：记录超时事件到用户状态，供任务结束时在卡片中提示"""
+        """交互请求超时回调：记录超时事件到用户状态，供任务结束时在卡片中提示"""
         state = self._get_state(user_id, chat_id)
         state["perm_timeout_count"] = state.get("perm_timeout_count", 0) + 1
         logger.warning(
-            "[CC] 权限确认超时: user=%s, tool=%s, request=%s, timeout=%ds",
+            "[CC] 交互请求超时: user=%s, tool=%s, request=%s, timeout=%ds",
             user_id, tool_name, request_id[:8], timeout,
         )
 
@@ -441,16 +455,22 @@ class PermissionManager:
 
         写入两个文件：
         - .feishu_perm_port: 权限服务器端口号
-        - .feishu_perm_timeout: 权限确认超时秒数（hook 用于设置 curl --max-time）
+        - .feishu_perm_timeout: hook 等待上限秒数（需覆盖最长交互等待时间）
         """
         port_file = self._data_dir / ".feishu_perm_port"
         timeout_file = self._data_dir / ".feishu_perm_timeout"
         try:
             port_file.parent.mkdir(parents=True, exist_ok=True)
             port_file.write_text(str(port))
-            # 写入超时值，hook 脚本据此设置 curl --max-time
             cfg = self._load_config()
-            timeout_file.write_text(str(cfg["permission_timeout"]))
+            hook_wait_limit = max(
+                cfg["permission_timeout"],
+                cfg["ask_user_timeout"] * _ASK_USER_MAX_QUESTIONS,
+                cfg["exit_plan_timeout"],
+            )
+            # 写入 hook 等待上限，避免 AskUserQuestion / ExitPlanMode
+            # 的服务端等待时间长于 curl --max-time 导致 hook 先超时。
+            timeout_file.write_text(str(hook_wait_limit))
             # 如果以 root 运行且有 run_as_user，修正文件归属让 hook 脚本可读
             run_as_user = cfg.get("run_as_user", "")
             if run_as_user and os.getuid() == 0:
