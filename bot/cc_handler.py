@@ -441,6 +441,43 @@ class ClaudeCodeHandler(BotHandler):
         if session.get("session_id"):
             self._session_store.import_session_record(user_id, session, touch=True)
 
+    def _load_selected_session(
+        self,
+        user_id: str,
+        session_id: str,
+        working_dir: str,
+    ) -> tuple[Optional[dict], Optional[pathlib.Path]]:
+        search_dir = self._normalize_session_dir(working_dir)
+        if not session_id or not search_dir:
+            return None, None
+
+        jsonl_path = find_session_jsonl(session_id, search_dir)
+        if not jsonl_path:
+            return None, None
+
+        session = read_session_metadata(
+            jsonl_path,
+            fallback_working_dir=search_dir,
+        )
+        if not session:
+            return None, None
+
+        actual_dir = self._normalize_session_dir(session.get("working_dir", ""))
+        if actual_dir != search_dir:
+            return None, None
+
+        indexed_session = next(
+            (
+                indexed
+                for indexed in self._session_store.load_user_sessions(user_id)
+                if indexed.get("session_id") == session_id
+            ),
+            None,
+        )
+        if indexed_session:
+            session = merge_indexed_sessions_with_real([indexed_session], [session])[0]
+        return session, jsonl_path
+
     def _rename_session(
         self,
         user_id: str,
@@ -495,7 +532,13 @@ class ClaudeCodeHandler(BotHandler):
         return "\n".join(lines)
 
     def _restore_session(
-        self, user_id: str, chat_id: str, session: dict,
+        self,
+        user_id: str,
+        chat_id: str,
+        session: dict,
+        *,
+        jsonl_path: Optional[pathlib.Path] = None,
+        async_followups: bool = False,
     ) -> tuple[bool, str]:
         state = self._get_state(user_id, chat_id)
         if state.get("running"):
@@ -511,7 +554,8 @@ class ClaudeCodeHandler(BotHandler):
         if not os.path.isdir(target_dir):
             return False, f"工作目录已不存在: {target_dir}，请使用 /cd 切换到有效目录"
 
-        jsonl_path = find_session_jsonl(target_sid, target_dir)
+        if jsonl_path is None:
+            jsonl_path = find_session_jsonl(target_sid, target_dir)
         if not jsonl_path:
             return False, "目标会话已不可恢复，对应 JSONL 文件不存在"
 
@@ -539,16 +583,39 @@ class ClaudeCodeHandler(BotHandler):
             user_id, target_sid[:8], target_dir,
         )
 
-        rounds = parse_session_rounds(jsonl_path, HISTORY_PREVIEW_ROUNDS)
-        if rounds:
-            card = cards.build_history_preview_card(target_sid, rounds)
-            self.bot.reply_card(chat_id, card)
-
-        self._send_perm_select_card_if_manual(chat_id, user_id)
+        if async_followups:
+            threading.Thread(
+                target=self._send_restore_followups,
+                args=(user_id, chat_id, target_sid, jsonl_path),
+                daemon=True,
+            ).start()
+        else:
+            self._send_restore_followups(user_id, chat_id, target_sid, jsonl_path)
         return True, (
             f"已切换到会话 {target_sid[:8]}…\n"
             f"工作目录: {display_path(target_dir)}"
         )
+
+    def _send_restore_followups(
+        self,
+        user_id: str,
+        chat_id: str,
+        session_id: str,
+        jsonl_path: pathlib.Path,
+    ) -> None:
+        try:
+            rounds = parse_session_rounds(jsonl_path, HISTORY_PREVIEW_ROUNDS)
+            if rounds:
+                card = cards.build_history_preview_card(session_id, rounds)
+                self.bot.reply_card(chat_id, card)
+            self._send_perm_select_card_if_manual(chat_id, user_id)
+        except Exception as e:
+            logger.warning(
+                "[CC] 恢复会话后发送附加卡片失败: user=%s, session=%s, error=%s",
+                user_id,
+                session_id[:8],
+                e,
+            )
 
     # ---- 子进程管理 ----
 
@@ -1789,9 +1856,10 @@ class ClaudeCodeHandler(BotHandler):
                 return self.bot.make_card_response(toast="无效的会话 ID")
             state = self._get_state(user_id, chat_id)
             search_dir = self._normalize_session_dir(target_dir) or state["working_dir"]
-            candidate = self._find_session_by_id(
-                self._get_current_dir_session_candidates(user_id, search_dir),
+            candidate, jsonl_path = self._load_selected_session(
+                user_id,
                 target_sid,
+                search_dir,
             )
             if not candidate:
                 return self.bot.make_card_response(toast="会话不存在，或已不在该目录下")
@@ -1799,6 +1867,8 @@ class ClaudeCodeHandler(BotHandler):
                 user_id,
                 chat_id,
                 candidate,
+                jsonl_path=jsonl_path,
+                async_followups=True,
             )
             return self.bot.make_card_response(toast=message)
 
