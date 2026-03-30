@@ -594,6 +594,7 @@ def build_session_row(session: dict, current_session_id: str) -> list[dict]:
     working_dir = display_path(session.get("working_dir") or "") or "默认目录"
     title = session.get("title", "（无标题）")
     starred = session.get("starred", False)
+    title_display = f"⭐ {title}" if starred else title
     last_activity = session.get("last_activity", "")
     # 格式化时间（UTC → 北京时间 UTC+8，去掉秒）
     try:
@@ -610,7 +611,7 @@ def build_session_row(session: dict, current_session_id: str) -> list[dict]:
     return [
         {
             "tag": "markdown",
-            "content": f"**{short_id}…** | `{working_dir}` | {time_str}\n{title}",
+            "content": f"**{short_id}…** | `{working_dir}` | {time_str}\n{title_display}",
         },
         {
             "tag": "action",
@@ -659,17 +660,43 @@ def build_sessions_card(
     current_session_id: str,
     working_dir: str,
     total_count: int,
+    *,
+    shown_starred_count: int,
+    total_starred_count: int,
+    shown_unstarred_count: int,
+    total_unstarred_count: int,
 ) -> dict:
     """构造当前目录会话选择卡片
 
     Args:
-        sessions: 当前卡片实际展示的会话列表（已按 last_activity 倒序）
+        sessions: 当前卡片实际展示的会话列表（收藏优先，其余按 last_activity 倒序）
         current_session_id: 当前会话 ID，用于高亮标记
         working_dir: 当前工作目录
         total_count: 当前目录下真实可恢复会话总数
+        shown_starred_count: 当前卡片实际展示的收藏会话数
+        total_starred_count: 当前目录下收藏的真实会话总数
+        shown_unstarred_count: 当前卡片实际展示的未收藏会话数
+        total_unstarred_count: 当前目录下未收藏真实会话总数
     """
     working_dir_display = display_path(working_dir) or working_dir or "."
-    shown_count = len(sessions)
+    hidden_starred_count = max(0, total_starred_count - shown_starred_count)
+    hidden_unstarred_count = max(0, total_unstarred_count - shown_unstarred_count)
+    summary_parts: list[str] = []
+    if total_starred_count:
+        if hidden_starred_count:
+            summary_parts.append(
+                f"收藏 {shown_starred_count} / {total_starred_count} 个（优先显示）"
+            )
+        else:
+            summary_parts.append(f"收藏 {shown_starred_count} 个（优先显示）")
+    if total_unstarred_count:
+        if hidden_unstarred_count:
+            summary_parts.append(
+                f"未收藏 {shown_unstarred_count} / {total_unstarred_count} 个（按最近活跃）"
+            )
+        else:
+            summary_parts.append(f"未收藏 {shown_unstarred_count} 个")
+    summary = "，".join(summary_parts) or f"共 {total_count} 个真实可恢复会话"
 
     elements: list[dict] = [
         {
@@ -677,7 +704,7 @@ def build_sessions_card(
             "content": (
                 f"当前目录：`{working_dir_display}`\n"
                 f"点击选择要恢复的会话（将切换会话并同步切换目录）。\n"
-                f"当前仅显示最近 {shown_count} / {total_count} 个真实可恢复会话。"
+                f"当前显示：{summary}。"
             ),
         },
         {"tag": "hr"},

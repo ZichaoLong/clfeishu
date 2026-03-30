@@ -34,12 +34,15 @@ class SessionStore:
     def load_user_sessions(self, user_id: str) -> list[dict]:
         """读取指定用户的历史会话列表（文件不存在则返回空列表）"""
         path = self._file_path()
-        try:
-            if path.exists():
-                data = json.loads(path.read_text(encoding="utf-8"))
+        with self._lock:
+            try:
+                raw_data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+                data = _normalize_session_index_data(raw_data)
+                if data != raw_data:
+                    self._write_file(path, data)
                 return data.get(user_id, [])
-        except Exception as e:
-            logger.warning("[CC] 读取历史会话文件失败: %s", e)
+            except Exception as e:
+                logger.warning("[CC] 读取历史会话文件失败: %s", e)
         return []
 
     def import_session_record(
@@ -58,20 +61,14 @@ class SessionStore:
         path = self._file_path()
         with self._lock:
             try:
-                data: dict = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+                raw_data: dict = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+                data = _normalize_session_index_data(raw_data)
             except Exception as e:
                 logger.warning("[CC] 读取历史会话文件失败，重置: %s", e)
                 data = {}
 
             sessions: list[dict] = data.get(user_id, [])
             existing = next((s for s in sessions if s["session_id"] == session_id), None)
-            explicit_name = _normalize_session_name(
-                session.get("session_name", "")
-            ) or (
-                session.get("title", "")
-                if session.get("title_customized")
-                else ""
-            )
             if existing:
                 existing["working_dir"] = session.get("working_dir") or existing.get("working_dir", "")
                 existing["created_at"] = _earlier_time(
@@ -90,11 +87,6 @@ class SessionStore:
                     )
                 if session.get("starred"):
                     existing["starred"] = True
-                if explicit_name and not existing.get("title_customized"):
-                    existing["title"] = explicit_name
-                    existing["title_customized"] = True
-                elif not existing.get("title_customized") and session.get("title"):
-                    existing["title"] = session["title"]
             else:
                 if touch:
                     last_activity = _later_time(session.get("last_activity", ""), now)
@@ -104,29 +96,25 @@ class SessionStore:
                 new_record = {
                     "session_id": session_id,
                     "working_dir": session.get("working_dir", ""),
-                    "title": explicit_name or session.get("title") or f"会话 {session_id[:8]}…",
                     "created_at": created_at,
                     "last_activity": last_activity,
                     "starred": bool(session.get("starred", False)),
                 }
-                if explicit_name:
-                    new_record["title_customized"] = True
                 sessions.insert(0, new_record)
 
             data[user_id] = self._prune_sessions(sessions)
             self._write_file(path, data)
 
-    def upsert_session(
-        self, user_id: str, session_id: str, working_dir: str, title: str
-    ) -> None:
-        """新增或更新一条历史会话记录，清理过期会话（超过 _SESSION_EXPIRE_DAYS 天未活跃且未收藏）"""
+    def upsert_session(self, user_id: str, session_id: str, working_dir: str) -> None:
+        """新增或更新一条历史会话索引记录，清理过期未收藏会话"""
         now = datetime.datetime.utcnow().isoformat(timespec="seconds")
         path = self._file_path()
 
         with self._lock:
             # 读取全量数据
             try:
-                data: dict = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+                raw_data: dict = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+                data = _normalize_session_index_data(raw_data)
             except Exception as e:
                 logger.warning("[CC] 读取历史会话文件失败，重置: %s", e)
                 data = {}
@@ -136,15 +124,12 @@ class SessionStore:
             # 查找是否已存在该 session_id
             existing = next((s for s in sessions if s["session_id"] == session_id), None)
             if existing:
+                existing["working_dir"] = working_dir or existing.get("working_dir", "")
                 existing["last_activity"] = now
-                # 用户未手动重命名过的会话，自动更新标题为最新一条消息
-                if not existing.get("title_customized"):
-                    existing["title"] = title
             else:
                 sessions.insert(0, {
                     "session_id": session_id,
                     "working_dir": working_dir,
-                    "title": title,
                     "created_at": now,
                     "last_activity": now,
                     "starred": False,
@@ -169,7 +154,8 @@ class SessionStore:
         path = self._file_path()
         with self._lock:
             try:
-                data: dict = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+                raw_data: dict = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+                data = _normalize_session_index_data(raw_data)
             except Exception:
                 return None
             sessions: list[dict] = data.get(user_id, [])
@@ -181,24 +167,6 @@ class SessionStore:
             data[user_id] = sessions
             self._write_file(path, data)
             return new_starred
-
-    def rename_session(self, user_id: str, session_id: str, new_title: str) -> bool:
-        """重命名会话标题，返回是否成功"""
-        path = self._file_path()
-        with self._lock:
-            try:
-                data: dict = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-            except Exception:
-                return False
-            sessions: list[dict] = data.get(user_id, [])
-            target = next((s for s in sessions if s["session_id"] == session_id), None)
-            if not target:
-                return False
-            target["title"] = new_title
-            target["title_customized"] = True
-            data[user_id] = sessions
-            self._write_file(path, data)
-            return True
 
     def _write_file(self, path: pathlib.Path, data: dict) -> None:
         """原子写入会话文件（先写临时文件，再 rename 替换）"""
@@ -246,6 +214,35 @@ def find_session_jsonl(session_id: str, working_dir: str) -> Optional[pathlib.Pa
     return None
 
 
+def rename_session_on_disk(
+    session_id: str,
+    working_dir: str,
+    new_title: str,
+) -> Optional[dict]:
+    """向 Claude 会话 JSONL 追加重命名事件，并返回最新元数据"""
+    normalized_title = _normalize_session_name(new_title)
+    if not session_id or not normalized_title:
+        return None
+
+    jsonl_path = find_session_jsonl(session_id, working_dir)
+    if not jsonl_path:
+        return None
+
+    try:
+        with open(jsonl_path, "a", encoding="utf-8") as f:
+            for entry in (
+                {"type": "custom-title", "customTitle": normalized_title, "sessionId": session_id},
+                {"type": "agent-name", "agentName": normalized_title, "sessionId": session_id},
+            ):
+                f.write(json.dumps(entry, ensure_ascii=False))
+                f.write("\n")
+    except OSError as e:
+        logger.warning("[CC] 写入会话重命名事件失败: %s (%s)", e, jsonl_path)
+        return None
+
+    return read_session_metadata(jsonl_path, fallback_working_dir=working_dir)
+
+
 def scan_working_dir_sessions(working_dir: str) -> list[dict]:
     """扫描指定目录下真实存在的 Claude 会话文件"""
     claude_projects = pathlib.Path.home() / ".claude" / "projects"
@@ -269,7 +266,6 @@ def read_session_metadata(
     jsonl_path: pathlib.Path,
     *,
     fallback_working_dir: str = "",
-    fallback_title: str = "",
 ) -> Optional[dict]:
     """读取单个 Claude JSONL 会话文件的展示元数据"""
     session_id = jsonl_path.stem
@@ -331,7 +327,6 @@ def read_session_metadata(
 
     title = (
         custom_title
-        or fallback_title
         or latest_user_text
         or f"会话 {session_id[:8]}…"
     ).strip()
@@ -354,7 +349,7 @@ def merge_indexed_sessions_with_real(
     indexed_sessions: list[dict],
     real_sessions: list[dict],
 ) -> list[dict]:
-    """用索引元数据覆盖真实会话的展示信息，仅返回真实存在的会话"""
+    """将索引元数据合并到真实会话，仅返回真实存在的会话"""
     indexed_by_id = {
         session.get("session_id", ""): session
         for session in indexed_sessions
@@ -385,7 +380,6 @@ def load_recoverable_indexed_sessions(indexed_sessions: list[dict]) -> list[dict
         real_session = read_session_metadata(
             jsonl_path,
             fallback_working_dir=indexed.get("working_dir", ""),
-            fallback_title=indexed.get("title", ""),
         )
         if not real_session:
             continue
@@ -397,11 +391,6 @@ def load_recoverable_indexed_sessions(indexed_sessions: list[dict]) -> list[dict
 def _merge_session_record(indexed: dict, real: dict) -> dict:
     merged = real.copy()
     merged.update(indexed)
-    indexed_session_name = _normalize_session_name(
-        indexed.get("title", "")
-        if indexed.get("title_customized")
-        else ""
-    )
     real_session_name = _normalize_session_name(real.get("session_name", ""))
 
     if real.get("working_dir"):
@@ -414,15 +403,60 @@ def _merge_session_record(indexed: dict, real: dict) -> dict:
         indexed.get("last_activity", ""),
         real.get("last_activity", ""),
     )
-    merged["session_name"] = indexed_session_name or real_session_name
-    if indexed_session_name:
-        merged["title"] = indexed["title"]
-    elif real_session_name:
-        merged["title"] = real.get("title", "") or real_session_name
-    elif not merged.get("title"):
-        merged["title"] = real.get("title", "") or indexed.get("title", "")
+    merged["session_name"] = real_session_name
+    merged["title"] = real.get("title", "") or f"会话 {merged['session_id'][:8]}…"
     merged["starred"] = bool(indexed.get("starred", False))
     return merged
+
+
+def _normalize_session_index_data(raw_data: object) -> dict:
+    if not isinstance(raw_data, dict):
+        return {}
+
+    normalized: dict = {}
+    for user_id, sessions in raw_data.items():
+        if not isinstance(user_id, str) or not isinstance(sessions, list):
+            continue
+
+        normalized_sessions = []
+        for session in sessions:
+            normalized_session = _normalize_session_index_record(session)
+            if normalized_session:
+                normalized_sessions.append(normalized_session)
+        normalized[user_id] = normalized_sessions
+    return normalized
+
+
+def _normalize_session_index_record(raw_session: object) -> Optional[dict]:
+    if not isinstance(raw_session, dict):
+        return None
+
+    session_id = raw_session.get("session_id", "")
+    if not isinstance(session_id, str) or not session_id:
+        return None
+
+    working_dir = raw_session.get("working_dir", "")
+    if not isinstance(working_dir, str):
+        working_dir = ""
+    created_at = raw_session.get("created_at", "")
+    if not isinstance(created_at, str):
+        created_at = ""
+    last_activity = raw_session.get("last_activity", "")
+    if not isinstance(last_activity, str):
+        last_activity = ""
+
+    if not created_at:
+        created_at = last_activity
+    if not last_activity:
+        last_activity = created_at
+
+    return {
+        "session_id": session_id,
+        "working_dir": os.path.realpath(working_dir) if working_dir else "",
+        "created_at": created_at,
+        "last_activity": last_activity,
+        "starred": bool(raw_session.get("starred", False)),
+    }
 
 
 def _extract_text_content(content: object) -> str:

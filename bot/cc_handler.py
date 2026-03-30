@@ -45,6 +45,8 @@ from bot.session_store import (
     load_recoverable_indexed_sessions,
     merge_indexed_sessions_with_real,
     parse_session_rounds,
+    read_session_metadata,
+    rename_session_on_disk,
     scan_working_dir_sessions,
 )
 from bot.permission_manager import (
@@ -66,7 +68,8 @@ _IDLE_PATCH_INTERVAL = 2.0  # 无新数据时进度提示刷新间隔（秒）
 # 默认配置
 _DEFAULT_TIMEOUT = 600          # 默认超时 10 分钟
 _DEFAULT_MAX_TURNS = 50         # Claude Code 最大轮次
-_DEFAULT_SESSION_LIST_LIMIT = 5 # /session 默认展示最近会话数
+_DEFAULT_SESSION_LIST_LIMIT = 5 # /session 默认额外展示最近未收藏会话数
+_DEFAULT_SESSION_STARRED_LIMIT = 20 # /session 默认最多展示的当前目录收藏会话数
 _MAX_QUEUE_SIZE = 10            # 每会话最大排队指令数
 
 
@@ -82,10 +85,10 @@ class ClaudeCodeHandler(BotHandler):
     # detail: /help 中的详细说明
     _SPECIAL_COMMANDS: list[dict] = [
         {"usage": "/new",       "brief": "重置会话",                    "detail": "重置当前会话（清除上下文，开启新对话）"},
-        {"usage": "/session",   "brief": "查看当前目录会话",              "detail": "列出当前目录下最近可恢复会话，可点击选择恢复"},
-        {"usage": "/resume <会话ID或标题>", "brief": "恢复指定会话",      "detail": "按会话 ID、ID 前缀或标题恢复会话，并切换到该会话目录"},
-        {"usage": "/star",      "brief": "收藏/取消收藏当前会话",          "detail": "收藏或取消收藏当前会话（收藏后不会被自动清理）"},
-        {"usage": "/rename <标题>", "brief": "重命名当前会话",            "detail": "修改当前会话的标题，方便后续查找"},
+        {"usage": "/session",   "brief": "查看当前目录会话",              "detail": "列出当前目录下可恢复会话，收藏会话优先显示，并补充最近未收藏会话"},
+        {"usage": "/resume <会话ID或会话名>", "brief": "恢复指定会话",    "detail": "按会话 ID、ID 前缀或会话名恢复会话，并切换到该会话目录"},
+        {"usage": "/star",      "brief": "收藏/取消收藏当前会话",          "detail": "收藏或取消收藏当前会话（需会话已开始；收藏后不会被自动清理）"},
+        {"usage": "/rename <标题>", "brief": "重命名当前会话",            "detail": "修改当前会话的标题，方便后续查找（需会话已开始）"},
         {"usage": "/cancel",    "brief": "终止运行中的任务",             "detail": "终止当前正在运行的任务并清空队列"},
         {"usage": "/queue",     "brief": "查看/管理消息队列",             "detail": "查看排队指令 | `/queue remove N` 移除第 N 条 | `/queue clear` 清空"},
         {"usage": "/status",    "brief": "查看当前状态",                 "detail": "查看当前会话状态（目录、session、权限模式等）"},
@@ -191,6 +194,7 @@ class ClaudeCodeHandler(BotHandler):
                 "ask_user_timeout": cc.get("ask_user_timeout", _ASK_USER_TIMEOUT),
                 "exit_plan_timeout": cc.get("exit_plan_timeout", _EXIT_PLAN_TIMEOUT),
                 "session_list_limit": cc.get("session_list_limit", _DEFAULT_SESSION_LIST_LIMIT),
+                "session_starred_limit": cc.get("session_starred_limit", _DEFAULT_SESSION_STARRED_LIMIT),
                 "models": cc.get("models", DEFAULT_MODELS),
                 "default_model": cc.get("default_model", ""),
                 "claude_env": cc.get("claude_env") or {},
@@ -276,14 +280,15 @@ class ClaudeCodeHandler(BotHandler):
         perm_mode = state.get("session_perm_mode", "interactive")
         model_alias = state.get("session_model", "")
         model_display = self._get_model_label(model_alias) if model_alias else "CLI 默认"
-        # 查询持久化记录，获取自定义名称和收藏状态
+        # 查询持久化索引，获取收藏状态
         session_id = state["session_id"]
         sessions = self._session_store.load_user_sessions(user_id)
         session_record = next((s for s in sessions if s["session_id"] == session_id), None)
         session_display = f"{session_id[:8]}..."
+        current_session = self._read_session_metadata(session_id, working_dir)
+        if current_session and current_session.get("title"):
+            session_display = current_session["title"]
         if session_record:
-            if session_record.get("title_customized"):
-                session_display = session_record["title"]
             if session_record.get("starred"):
                 session_display += " ⭐"
         queue_size = len(state.get("message_queue", []))
@@ -308,12 +313,60 @@ class ClaudeCodeHandler(BotHandler):
     def _normalize_session_dir(raw: str) -> str:
         return os.path.realpath(raw) if raw else ""
 
+    def _read_session_metadata(self, session_id: str, working_dir: str) -> Optional[dict]:
+        jsonl_path = find_session_jsonl(session_id, working_dir)
+        if not jsonl_path:
+            return None
+        return read_session_metadata(
+            jsonl_path,
+            fallback_working_dir=working_dir,
+        )
+
     def _get_session_list_limit(self) -> int:
         raw_limit = self._load_config().get("session_list_limit", _DEFAULT_SESSION_LIST_LIMIT)
         try:
             return max(1, int(raw_limit))
         except (TypeError, ValueError):
             return _DEFAULT_SESSION_LIST_LIMIT
+
+    def _get_session_starred_limit(self) -> int:
+        raw_limit = self._load_config().get(
+            "session_starred_limit",
+            _DEFAULT_SESSION_STARRED_LIMIT,
+        )
+        try:
+            return max(1, int(raw_limit))
+        except (TypeError, ValueError):
+            return _DEFAULT_SESSION_STARRED_LIMIT
+
+    @staticmethod
+    def _sort_sessions_by_activity(sessions: list[dict]) -> list[dict]:
+        return sorted(
+            sessions,
+            key=lambda session: session.get("last_activity", ""),
+            reverse=True,
+        )
+
+    def _select_sessions_for_card(
+        self, sessions: list[dict],
+    ) -> tuple[list[dict], int, int, int, int]:
+        starred_sessions = self._sort_sessions_by_activity([
+            session for session in sessions
+            if session.get("starred", False)
+        ])
+        unstarred_sessions = self._sort_sessions_by_activity([
+            session for session in sessions
+            if not session.get("starred", False)
+        ])
+        visible_starred = starred_sessions[:self._get_session_starred_limit()]
+        visible_unstarred = unstarred_sessions[:self._get_session_list_limit()]
+        return (
+            visible_starred + visible_unstarred,
+            len(visible_starred),
+            len(starred_sessions),
+            len(visible_unstarred),
+            len(unstarred_sessions),
+        )
 
     def _get_current_dir_session_candidates(
         self, user_id: str, working_dir: str,
@@ -348,13 +401,23 @@ class ClaudeCodeHandler(BotHandler):
         sessions = self._get_current_dir_session_candidates(user_id, working_dir)
         if not sessions:
             return None, 0
-        visible_sessions = sessions[:self._get_session_list_limit()]
+        (
+            visible_sessions,
+            shown_starred_count,
+            total_starred_count,
+            shown_unstarred_count,
+            total_unstarred_count,
+        ) = self._select_sessions_for_card(sessions)
         return (
             cards.build_sessions_card(
                 visible_sessions,
                 current_session_id,
                 working_dir,
                 len(sessions),
+                shown_starred_count=shown_starred_count,
+                total_starred_count=total_starred_count,
+                shown_unstarred_count=shown_unstarred_count,
+                total_unstarred_count=total_unstarred_count,
             ),
             len(sessions),
         )
@@ -377,6 +440,19 @@ class ClaudeCodeHandler(BotHandler):
     def _ensure_session_record(self, user_id: str, session: dict) -> None:
         if session.get("session_id"):
             self._session_store.import_session_record(user_id, session, touch=True)
+
+    def _rename_session(
+        self,
+        user_id: str,
+        session_id: str,
+        working_dir: str,
+        new_title: str,
+    ) -> tuple[bool, str]:
+        renamed_session = rename_session_on_disk(session_id, working_dir, new_title)
+        if not renamed_session:
+            return False, "重命名失败，会话可能已不存在"
+        self._ensure_session_record(user_id, renamed_session)
+        return True, ""
 
     def _match_resume_candidate(
         self, arg: str, candidates: list[dict],
@@ -610,13 +686,10 @@ class ClaudeCodeHandler(BotHandler):
             )
             return
 
-        # 每轮对话开始时即更新会话记录（标题取当前 prompt），
-        # 避免进程中途退出导致信息停留在上一轮
+        # 每轮对话开始时即更新会话索引，
+        # 避免进程中途退出导致会话活跃时间停留在上一轮
         session_id = state["session_id"]
-        title = (text[:50] + "…") if len(text) > 50 else text
-        self._session_store.upsert_session(
-            user_id, session_id, state["working_dir"], title,
-        )
+        self._session_store.upsert_session(user_id, session_id, state["working_dir"])
 
         # 发送占位卡片（若有排队指令，卡片上附带队列剩余信息）
         # 有用户消息 ID 时以引用回复方式发送，便于在群聊中追溯指令来源
@@ -1281,11 +1354,12 @@ class ClaudeCodeHandler(BotHandler):
 
         # 5a. 特殊指令：收藏/取消收藏当前会话
         if text == "/star":
-            # 会话尚未持久化时，先创建记录以支持提前收藏
             if not state["session_started"]:
-                self._session_store.upsert_session(
-                    user_id, state["session_id"], state["working_dir"], "新会话"
+                self.bot.reply(
+                    chat_id,
+                    "当前会话尚未开始，发送第一条消息后才能收藏。",
                 )
+                return
             new_starred = self._session_store.toggle_star(user_id, state["session_id"])
             if new_starred is None:
                 self.bot.reply(chat_id, "收藏失败，请重试。")
@@ -1304,14 +1378,20 @@ class ClaudeCodeHandler(BotHandler):
             if not new_title:
                 self.bot.reply(chat_id, "请输入新标题，格式：`/rename 新标题`")
                 return
-            # 会话尚未持久化时，先创建记录以支持提前重命名
             if not state["session_started"]:
-                self._session_store.upsert_session(
-                    user_id, state["session_id"], state["working_dir"], "新会话"
+                self.bot.reply(
+                    chat_id,
+                    "当前会话尚未开始，发送第一条消息后才能重命名。",
                 )
-            ok = self._session_store.rename_session(user_id, state["session_id"], new_title)
+                return
+            ok, error = self._rename_session(
+                user_id,
+                state["session_id"],
+                state["working_dir"],
+                new_title,
+            )
             if not ok:
-                self.bot.reply(chat_id, "重命名失败，请重试。")
+                self.bot.reply(chat_id, error)
                 return
             self.bot.reply(chat_id, f"会话已重命名为：{new_title}")
             return
@@ -1472,9 +1552,11 @@ class ClaudeCodeHandler(BotHandler):
                     self._get_current_dir_session_candidates(user_id, target_dir),
                     target_sid,
                 )
+                rename_dir = target_dir
                 if candidate:
+                    rename_dir = candidate.get("working_dir", target_dir) or target_dir
                     self._ensure_session_record(user_id, candidate)
-                ok = self._session_store.rename_session(user_id, target_sid, new_title)
+                ok, _ = self._rename_session(user_id, target_sid, rename_dir, new_title)
                 if not ok:
                     return self.bot.make_card_response(toast="重命名失败，会话可能已不存在")
                 state.pop("_pending_rename", None)
@@ -1806,9 +1888,11 @@ class ClaudeCodeHandler(BotHandler):
                 self._get_current_dir_session_candidates(user_id, target_dir),
                 target_sid,
             )
+            rename_dir = target_dir
             if candidate:
+                rename_dir = candidate.get("working_dir", target_dir) or target_dir
                 self._ensure_session_record(user_id, candidate)
-            ok = self._session_store.rename_session(user_id, target_sid, new_title)
+            ok, _ = self._rename_session(user_id, target_sid, rename_dir, new_title)
             if not ok:
                 return self.bot.make_card_response(toast="重命名失败，会话可能已不存在")
             # 清除暂存状态，刷新会话列表
