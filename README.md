@@ -1,5 +1,7 @@
 # feishu-cc
 
+> 说明：本项目最开始来源于 [shenman9/feishu_bot](https://github.com/shenman9/feishu_bot)，当前仓库是从 `feishu_bot` 中抽取出来的子集，并在此基础上做了一些功能、特性修改。
+
 通过飞书操作本地 Claude Code 的机器人服务。
 
 在飞书里直接发 prompt 给 Claude Code，结果以卡片实时回显；工具权限确认、AskUserQuestion 选项、计划审批均通过飞书卡片交互完成。
