@@ -93,6 +93,50 @@ echo "       安装软件包..."
 "$VENV_DIR/bin/pip" install -q "$INSTALL_DIR"
 _green "  ✓ 安装完成（代码已部署到 venv，源码目录可删除）"
 
+# 清理 ~/.claude/settings.json 中已失效的旧 hook 路径，避免普通 Claude CLI 报错
+"$PYTHON" - <<'PYEOF'
+import json
+import pathlib
+import sys
+
+p = pathlib.Path.home() / ".claude" / "settings.json"
+if not p.exists():
+    sys.exit(0)
+
+try:
+    settings = json.loads(p.read_text())
+except Exception:
+    sys.exit(0)
+
+hooks = settings.get("hooks", {})
+pre = hooks.get("PreToolUse", [])
+changed = False
+new_pre = []
+
+for rule in pre:
+    kept = []
+    for hook in rule.get("hooks", []):
+        command = hook.get("command", "")
+        if "permission_hook.sh" in command and not pathlib.Path(command).expanduser().exists():
+            changed = True
+            continue
+        kept.append(hook)
+    if kept:
+        nr = dict(rule)
+        nr["hooks"] = kept
+        new_pre.append(nr)
+    elif rule.get("hooks"):
+        changed = True
+
+if changed:
+    hooks["PreToolUse"] = new_pre
+    if not hooks["PreToolUse"]:
+        del hooks["PreToolUse"]
+    settings["hooks"] = hooks
+    p.write_text(json.dumps(settings, indent=2, ensure_ascii=False))
+    print("  ✓ 已清理 ~/.claude/settings.json 中失效的旧 hook 路径")
+PYEOF
+
 # ── 3. 初始化配置文件 ─────────────────────────────────────────
 echo ""
 echo "[ 3/6 ] 初始化配置文件..."

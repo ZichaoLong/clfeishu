@@ -31,6 +31,11 @@ _ASK_USER_MAX_QUESTIONS = 5     # AskUserQuestion 最多问题数（用于 hook 
 import threading
 
 
+def _is_feishu_hook_command(command: str) -> bool:
+    """判断是否为 feishu-cc 注册的 permission hook 命令。"""
+    return "permission_hook.sh" in (command or "")
+
+
 def _diagnose_port_occupation(port: int) -> str:
     """诊断端口占用情况，返回可读的诊断信息
 
@@ -590,23 +595,28 @@ class PermissionManager:
         from bot.constants import BOT_DIR
         hook_script = str(BOT_DIR / "permission_hook.sh")
 
-        # 检查是否已配置（PreToolUse）
         hooks = settings.get("hooks", {})
         pre_hooks = hooks.get("PreToolUse", [])
+        filtered_pre_hooks = []
+        removed_hook_commands: list[str] = []
+        had_legacy_permission_request = "PermissionRequest" in hooks
 
-        already_configured = False
         for rule in pre_hooks:
-            for h in rule.get("hooks", []):
-                if h.get("command") == hook_script:
-                    already_configured = True
-                    break
+            kept_hooks = []
+            for hook in rule.get("hooks", []):
+                command = hook.get("command", "")
+                if _is_feishu_hook_command(command):
+                    removed_hook_commands.append(command)
+                    continue
+                kept_hooks.append(hook)
 
-        if already_configured:
-            logger.info("[CC] PreToolUse Hook 已配置，跳过注册")
-            return
+            if kept_hooks:
+                new_rule = dict(rule)
+                new_rule["hooks"] = kept_hooks
+                filtered_pre_hooks.append(new_rule)
 
         # 移除旧的 PermissionRequest hook（如有）
-        if "PermissionRequest" in hooks:
+        if had_legacy_permission_request:
             del hooks["PermissionRequest"]
             logger.info("[CC] 已移除旧的 PermissionRequest Hook")
 
@@ -620,8 +630,16 @@ class PermissionManager:
                 }
             ],
         }
-        pre_hooks.append(new_hook_rule)
-        hooks["PreToolUse"] = pre_hooks
+        desired_pre_hooks = filtered_pre_hooks + [new_hook_rule]
+
+        if desired_pre_hooks == pre_hooks and not removed_hook_commands and not had_legacy_permission_request:
+            logger.info("[CC] PreToolUse Hook 已配置，跳过注册")
+            return
+
+        if removed_hook_commands:
+            logger.info("[CC] 已清理旧的 feishu-cc Hook: %s", removed_hook_commands)
+
+        hooks["PreToolUse"] = desired_pre_hooks
         settings["hooks"] = hooks
 
         try:
