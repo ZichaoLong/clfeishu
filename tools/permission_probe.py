@@ -175,7 +175,7 @@ def builtin_cases() -> list[ProbeCase]:
             "edit_tool",
             "Edit 工具不自动放行",
             "Edit",
-            {"file_path": "README.md", "old_string": "feishu-cc", "new_string": "feishu-cc"},
+            {"file_path": "README.md", "old_string": "old text", "new_string": "new text"},
             "应走权限流程。",
         ),
     ]
@@ -287,7 +287,7 @@ def run_case(case: ProbeCase, fake_data_dir: Path) -> dict[str, Any]:
         text=True,
         capture_output=True,
         cwd=repo_root(),
-        env={**os.environ, "FEISHU_CC_DATA_DIR": str(fake_data_dir)},
+        env={**os.environ, "CLFEISHU_DATA_DIR": str(fake_data_dir)},
     )
     stderr_lines = [line for line in proc.stderr.splitlines() if line.strip()]
     stdout_lines = [line for line in proc.stdout.splitlines() if line.strip()]
@@ -353,7 +353,7 @@ def main() -> int:
     if not hook_path().is_file():
         raise SystemExit(f"未找到 hook 脚本: {hook_path()}")
 
-    with tempfile.TemporaryDirectory(prefix="feishu-cc-probe-") as td:
+    with tempfile.TemporaryDirectory(prefix="clfeishu-probe-") as td:
         fake_data_dir = Path(td)
         (fake_data_dir / ".feishu_perm_port").write_text(str(FAKE_PORT), encoding="utf-8")
         (fake_data_dir / ".feishu_perm_timeout").write_text(str(FAKE_TIMEOUT), encoding="utf-8")

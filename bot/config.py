@@ -2,7 +2,7 @@
 配置加载模块
 
 从配置目录读取系统配置和组件配置。
-配置目录优先从环境变量 CC_CONFIG_DIR 读取，回落到项目根目录下的 config/。
+配置目录优先从环境变量 CLFEISHU_CONFIG_DIR 读取，回落到项目根目录下的 config/。
 - system.yaml: 飞书应用凭证（app_id, app_secret）
 - {name}.yaml: 各组件独立配置
 """
@@ -13,8 +13,8 @@ from pathlib import Path
 import yaml
 
 _CONFIG_DIR = (
-    Path(os.environ["CC_CONFIG_DIR"])
-    if "CC_CONFIG_DIR" in os.environ
+    Path(os.environ["CLFEISHU_CONFIG_DIR"])
+    if "CLFEISHU_CONFIG_DIR" in os.environ
     else Path(__file__).parent.parent / "config"  # fallback：仅开发环境原地运行时有效
 )
 

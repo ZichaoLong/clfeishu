@@ -18,10 +18,10 @@ BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
 BOT_DIR = pathlib.Path(__file__).parent   # bot/ 所在目录（安装后为 venv site-packages/bot/）
 PROJECT_ROOT = BOT_DIR.parent             # 安装后为 site-packages/，开发时为项目根
 
-# 运行时数据目录 fallback：仅在未设置 CC_DATA_DIR 环境变量时由 cc_handler 使用。
-# standalone.py 优先从 os.environ["CC_DATA_DIR"] 注入实际路径，
+# 运行时数据目录 fallback：仅在未设置 CLFEISHU_DATA_DIR 环境变量时由 cc_handler 使用。
+# standalone.py 优先从 os.environ["CLFEISHU_DATA_DIR"] 注入实际路径，
 # 正常安装部署时此 fallback 不会生效。
-CC_DATA_DIR = PROJECT_ROOT / "data" / "claude_code"
+CLFEISHU_DATA_DIR = PROJECT_ROOT / "data" / "claude_code"
 
 # /model 默认可选模型列表（配置文件未指定时使用）
 DEFAULT_MODELS: list[dict] = [

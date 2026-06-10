@@ -10,9 +10,9 @@
 #   2 = 拒绝工具调用（stderr 内容反馈给 Claude）
 #
 # 是否真正劫持由权限服务器的 session 注册状态决定，而非环境变量：
-# - feishu-cc 启动 claude 子进程前注册 session_id，任务结束后注销；
+# - clfeishu 启动 claude 子进程前注册 session_id，任务结束后注销；
 # - 服务器对未注册的 session 直接返回 allow，hook 对本地交互式 CLI 完全透明；
-# - FEISHU_CC_DATA_DIR 由 cc_handler.py 注入，仅用于告知 hook 端口文件位置，
+# - CLFEISHU_DATA_DIR 由 cc_handler.py 注入，仅用于告知 hook 端口文件位置，
 #   未注入时使用默认路径，行为不变。
 
 set -euo pipefail
@@ -20,8 +20,8 @@ set -euo pipefail
 # 读取 stdin（权限请求 JSON）必须最先完成，stdin 只能读取一次
 INPUT=$(cat)
 
-# 端口文件位置：FEISHU_CC_DATA_DIR 可覆盖默认路径（用于自定义数据目录场景）
-DATA_DIR="${FEISHU_CC_DATA_DIR:-$HOME/.local/share/feishu-cc}"
+# 端口文件位置：CLFEISHU_DATA_DIR 可覆盖默认路径（用于自定义数据目录场景）
+DATA_DIR="${CLFEISHU_DATA_DIR:-$HOME/.local/share/clfeishu}"
 
 # 日志文件（数据目录不存在时写入失败会被静默忽略）
 LOG_FILE="${DATA_DIR}/feishu_hook.log"

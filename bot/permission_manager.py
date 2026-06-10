@@ -32,7 +32,7 @@ import threading
 
 
 def _is_feishu_hook_command(command: str) -> bool:
-    """判断是否为 feishu-cc 注册的 permission hook 命令。"""
+    """判断是否为 clfeishu 注册的 permission hook 命令。"""
     return "permission_hook.sh" in (command or "")
 
 
@@ -637,7 +637,7 @@ class PermissionManager:
             return
 
         if removed_hook_commands:
-            logger.info("[CC] 已清理旧的 feishu-cc Hook: %s", removed_hook_commands)
+            logger.info("[CC] 已清理旧的 clfeishu Hook: %s", removed_hook_commands)
 
         hooks["PreToolUse"] = desired_pre_hooks
         settings["hooks"] = hooks

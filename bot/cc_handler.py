@@ -27,7 +27,7 @@ from bot.handler import BotHandler
 
 from bot.constants import (
     KEYWORD,
-    CC_DATA_DIR,
+    CLFEISHU_DATA_DIR,
     DEFAULT_MODELS,
     HISTORY_PREVIEW_ROUNDS,
     display_path,
@@ -107,7 +107,7 @@ class ClaudeCodeHandler(BotHandler):
     ):
         super().__init__()
         # 运行时数据目录（子类可注入，实现多实例隔离）
-        self._data_dir: pathlib.Path = data_dir if data_dir is not None else CC_DATA_DIR
+        self._data_dir: pathlib.Path = data_dir if data_dir is not None else CLFEISHU_DATA_DIR
         # 配置目录（None 表示使用默认的 config/claude_code.yaml）
         self._config_dir: Optional[pathlib.Path] = config_dir
         # "user_id:chat_id" -> 用户状态（按群聊隔离）
@@ -691,7 +691,7 @@ class ClaudeCodeHandler(BotHandler):
         env = os.environ.copy()
         env.pop("CLAUDECODE", None)
         # 将数据目录路径传递给子进程，hook 脚本据此找到正确的端口文件
-        env["FEISHU_CC_DATA_DIR"] = str(self._data_dir)
+        env["CLFEISHU_DATA_DIR"] = str(self._data_dir)
         # 注入用户自定义环境变量（如 ANTHROPIC_BASE_URL、代理设置等）
         for key, val in (cfg.get("claude_env") or {}).items():
             env[str(key)] = str(val)

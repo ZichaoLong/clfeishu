@@ -27,8 +27,8 @@ class ClaudeCodeBot(FeishuBot):
     def __init__(self, app_id: str, app_secret: str):
         super().__init__(app_id, app_secret)
         # 通过环境变量注入配置目录和数据目录（install.sh 负责设置）
-        config_dir = Path(os.environ["CC_CONFIG_DIR"]) if "CC_CONFIG_DIR" in os.environ else None
-        data_dir = Path(os.environ["CC_DATA_DIR"]) if "CC_DATA_DIR" in os.environ else None
+        config_dir = Path(os.environ["CLFEISHU_CONFIG_DIR"]) if "CLFEISHU_CONFIG_DIR" in os.environ else None
+        data_dir = Path(os.environ["CLFEISHU_DATA_DIR"]) if "CLFEISHU_DATA_DIR" in os.environ else None
         self._handler = WorkspaceClaudeCodeHandler(data_dir=data_dir, config_dir=config_dir)
         self._handler.on_register(self)
 

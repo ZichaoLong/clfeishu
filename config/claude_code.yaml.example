@@ -1,4 +1,4 @@
-# feishu-cc 配置
+# clfeishu 配置
 # 以下配置均为可选；未填写时使用代码内默认值。
 #
 # claude_path: "/usr/bin/claude"      # 默认值: "/usr/bin/claude"

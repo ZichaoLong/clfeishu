@@ -1,10 +1,10 @@
 """
-feishu-cc 启动入口
+clfeishu 启动入口
 
-由 systemd 服务或管理脚本 feishu-cc 调用：
+由 systemd 服务或管理脚本 clfeishu 调用：
     python -m bot
 
-配置目录通过环境变量 CC_CONFIG_DIR 指定，数据目录通过 CC_DATA_DIR 指定。
+配置目录通过环境变量 CLFEISHU_CONFIG_DIR 指定，数据目录通过 CLFEISHU_DATA_DIR 指定。
 install.sh 会自动设置这两个变量。
 """
 
@@ -26,7 +26,7 @@ def main() -> None:
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
     )
 
-    cc_config_dir = os.environ.get("CC_CONFIG_DIR")
+    cc_config_dir = os.environ.get("CLFEISHU_CONFIG_DIR")
     if cc_config_dir:
         system_path = Path(cc_config_dir) / "system.yaml"
         if not system_path.exists():
