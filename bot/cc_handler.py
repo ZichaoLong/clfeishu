@@ -549,8 +549,6 @@ class ClaudeCodeHandler(BotHandler):
             return False, "无效的会话 ID"
 
         target_dir = resolve_working_dir(session.get("working_dir", ""))
-        if target_sid == state["session_id"] and target_dir == state["working_dir"]:
-            return False, "当前会话无需恢复"
         if not os.path.isdir(target_dir):
             return False, f"工作目录已不存在: {target_dir}，请使用 /cd 切换到有效目录"
 
@@ -558,6 +556,26 @@ class ClaudeCodeHandler(BotHandler):
             jsonl_path = find_session_jsonl(target_sid, target_dir)
         if not jsonl_path:
             return False, "目标会话已不可恢复，对应 JSONL 文件不存在"
+
+        if target_sid == state["session_id"] and target_dir == state["working_dir"]:
+            state["session_started"] = True
+            state["cancelled"] = False
+            self._ensure_session_record(
+                user_id,
+                {
+                    **session,
+                    "session_id": target_sid,
+                    "working_dir": target_dir,
+                },
+            )
+            logger.info(
+                "[CC] 当前会话已存在，确认使用 resume: user=%s, session=%s",
+                user_id, target_sid[:8],
+            )
+            return True, (
+                f"已确认当前会话可继续：{target_sid[:8]}…\n"
+                f"工作目录: {display_path(target_dir)}"
+            )
 
         self._kill_process(user_id, chat_id)
         state["session_id"] = target_sid
@@ -651,6 +669,10 @@ class ClaudeCodeHandler(BotHandler):
         if model:
             cmd.extend(["--model", model])
         return cmd
+
+    def _session_jsonl_exists(self, session_id: str, working_dir: str) -> bool:
+        """Return whether Claude has already materialized this session on disk."""
+        return find_session_jsonl(session_id, working_dir) is not None
 
     def _kill_process(self, user_id: str, chat_id: str, wait: bool = True) -> None:
         """安全终止用户在指定群聊中运行的进程
@@ -798,16 +820,25 @@ class ClaudeCodeHandler(BotHandler):
             perm_mgr.server.register_session(session_id, user_id, chat_id)
 
         try:
+            session_started = bool(state.get("session_started", False))
+            if not session_started and self._session_jsonl_exists(state["session_id"], state["working_dir"]):
+                state["session_started"] = True
+                session_started = True
+                logger.info(
+                    "[CC] 检测到已有会话文件，切换为 resume: session=%s",
+                    state["session_id"][:8],
+                )
+
             cmd = self._build_command(
                 prompt, state["session_id"],
-                resume=state.get("session_started", False),
+                resume=session_started,
                 model=state.get("session_model", ""),
             )
             cwd = state["working_dir"]  # 始终为有效绝对路径
 
             logger.info(
                 "[CC] 启动子进程: user=%s, session=%s, resume=%s, cwd=%s",
-                user_id, state["session_id"][:8], state.get("session_started", False), cwd,
+                user_id, state["session_id"][:8], session_started, cwd,
             )
             logger.debug("[CC] 完整命令: %s", cmd)
 
@@ -999,8 +1030,10 @@ class ClaudeCodeHandler(BotHandler):
             if stderr_output:
                 logger.debug("[CC] stderr 输出: %s", stderr_output[:500])
 
-            # 进程正常结束后标记会话已启动，后续调用使用 --resume
-            if proc.returncode == 0:
+            # Claude may create the session JSONL before a timeout/cancel/non-zero exit.
+            # Once materialized, later invocations must use --resume instead of
+            # trying to create the same --session-id again.
+            if proc.returncode == 0 or self._session_jsonl_exists(state["session_id"], state["working_dir"]):
                 state["session_started"] = True
 
             # 最终内容组装
